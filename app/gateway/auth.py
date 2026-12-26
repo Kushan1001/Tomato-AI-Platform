@@ -1,7 +1,7 @@
 from fastapi import Header, HTTPException
 
 VALID_API_KEYS = {
-    'tomato-test-key': 'Team 1'
+    'tomato-test-key': 'team_1'
 }
 
 async def verify_api_key(authorization: str | None = Header(default = None)):
