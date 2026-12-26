@@ -8,11 +8,25 @@ class GeminiProvider(BaseProvider):
         self.client = AsyncOpenAI(api_key= settings.GEMINI_API_KEY,
                                   base_url=('https://generativelanguage.googleapis.com/v1beta/openai/')
                                 )
+        
 
-    async def chat(self, messages, model):
+    async def chat(self, messages, model, stream = False, tools = None,
+                   tool_choice = None):
+
+        request_params = {
+            'model' : model,
+            'messages': messages,
+            'stream': stream
+        }
+
+        if tools:
+            request_params['tools'] = tools
+
+        if tool_choice:
+            request_params['tool_choice'] = tool_choice
+
         response = await self.client.chat.completions.create(
-            messages = messages,
-            model = model
+            **request_params
         )
 
         return response

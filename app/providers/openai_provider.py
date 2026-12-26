@@ -8,10 +8,25 @@ class OpenAIProvider(BaseProvider):
     def __init__(self):
         self.client = AsyncOpenAI(api_key = settings.OPENAI_API_KEY)
 
-    async def chat(self, messages, model):
+
+    async def chat(self, messages, model, stream = False, tools = None,
+                   tool_choice = None):
+        
+        request_params = {
+            'model' : model,
+            'messages' : messages,
+            'stream' : stream
+        }
+
+        if tools:
+            request_params['tools'] = tools
+
+        if tool_choice:
+            request_params['tool_choice'] = tool_choice
+
+        
         response = await self.client.chat.completions.create(
-            model = model,
-            messages = messages
+            **request_params
         )
 
         return response
