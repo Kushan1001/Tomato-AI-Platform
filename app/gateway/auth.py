@@ -5,9 +5,13 @@ VALID_API_KEYS = {
     "tomato-test-key": {
         "team_id": "team_1",
         "api_key_id": "key_123"
+    },
+
+    "tomato-team2-test-key": {
+        "team_id": "team_2",
+        "api_key_id": "key_456"
     }
 }
-
 
 async def verify_api_key(
     authorization: str | None = Header(default=None)

@@ -1,4 +1,7 @@
 
+import json
+import hashlib
+
 from fastapi import (
     APIRouter,
     HTTPException,
@@ -9,7 +12,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.redis import redis_client
+from app.core.redis import redis_client, async_redis_client
 
 from app.gateway.schemas import ChatRequest
 from app.gateway.auth import verify_api_key
@@ -39,8 +42,43 @@ from app.services.usage_service import (
     record_usage
 )
 
+from app.services.cache_policy import is_cacheable
+from app.services.embedding_service import embedding_service
+from app.services.semantic_cache import semantic_cache
+
 
 router = APIRouter()
+
+
+async def record_cache_metric(team_id: str, metric: str):
+
+    key = f"semantic_cache:metrics:{team_id}:{metric}"
+
+    await async_redis_client.incr(key)
+
+
+def create_cache_namespace(
+    provider: str,
+    model: str,
+    messages: list
+):
+
+    system_messages = [
+        message for message in messages
+        if message.get("role") == "system"
+    ]
+
+    system_text = json.dumps(
+        system_messages,
+        sort_keys=True,
+        ensure_ascii=False
+    )
+
+    system_hash = hashlib.sha256(
+        system_text.encode("utf-8")
+    ).hexdigest()[:16]
+
+    return f"{provider}:{model}:{system_hash}"
 
 
 @router.post("/chat")
@@ -85,6 +123,7 @@ async def chat_completions(
         )
 
         if not rate_result["allowed"]:
+
             raise HTTPException(
                 status_code=429,
                 detail={
@@ -155,12 +194,77 @@ async def chat_completions(
             )
 
         if selected_model is None:
+
             raise HTTPException(
                 status_code=400,
                 detail="Requested model is unavailable"
             )
 
-        # 5. Estimate input tokens
+        # 5. M4: Semantic cache lookup
+
+        cache_embedding = None
+        cache_namespace = None
+
+        cache_allowed = is_cacheable(request)
+
+        if cache_allowed:
+
+            try:
+
+                cache_namespace = create_cache_namespace(
+                    provider=selected_model.provider,
+                    model=selected_model.model,
+                    messages=messages
+                )
+
+                cache_text = json.dumps(
+                    messages,
+                    sort_keys=True,
+                    ensure_ascii=False
+                )
+
+                # Generate embedding once.
+
+                cache_embedding = (
+                    await embedding_service.create_embedding(
+                        cache_text
+                    )
+                )
+
+                # Search Redis.
+
+                cached_response = await semantic_cache.get(
+                    team_id=team_id,
+                    cache_namespace=cache_namespace,
+                    embedding=cache_embedding
+                )
+
+                if cached_response is not None:
+
+                    await record_cache_metric(
+                        team_id,
+                        "hits"
+                    )
+
+                    return cached_response
+
+                await record_cache_metric(
+                    team_id,
+                    "misses"
+                )
+
+            except Exception as cache_error:
+
+                print(
+                    "CACHE LOOKUP ERROR:",
+                    repr(cache_error),
+                    flush=True
+                )
+
+                cache_embedding = None
+                cache_namespace = None
+
+        # 6. Estimate input tokens
 
         estimated_input_tokens = estimate_input_tokens(
             messages,
@@ -173,7 +277,7 @@ async def chat_completions(
             estimated_input_tokens + estimated_output_tokens
         )
 
-        # 6. Estimate cost across possible fallback models
+        # 7. Estimate cost across possible fallback models
 
         fallback_models = get_fallback_models(selected_model)
 
@@ -191,12 +295,9 @@ async def chat_completions(
             for model in possible_models
         ]
 
-        # Reserve the highest estimated cost so that
-        # a more expensive fallback is also covered.
-
         estimated_cost = max(estimated_costs)
 
-        # 7. Reserve team budget
+        # 8. Reserve team budget
 
         reservation, budget_error = reserve_budget(
             db=db,
@@ -215,7 +316,7 @@ async def chat_completions(
                 }
             )
 
-        # 8. Parse chaos header
+        # 9. Parse chaos header
 
         failed_provider = None
 
@@ -225,7 +326,7 @@ async def chat_completions(
 
             failed_provider = chaos_header.split("=", 1)[1]
 
-        # 9. Execute provider with fallback
+        # 10. Execute provider with fallback
 
         result = await execute_with_fallback(
             selected_model=selected_model,
@@ -242,8 +343,7 @@ async def chat_completions(
         actual_provider = result.provider
         actual_model = result.model
 
-        # Helper: record usage and settle reservation
-        # in the same database transaction.
+        # Helper: record usage and settle reservation.
 
         def save_usage_and_settle(usage):
 
@@ -279,7 +379,7 @@ async def chat_completions(
                 db.rollback()
                 raise
 
-        # 10. Handle streaming response
+        # 11. Handle streaming response
 
         if request.stream:
 
@@ -293,9 +393,6 @@ async def chat_completions(
 
                         chunk_usage = extract_usage(chunk)
 
-                        # Provider usage may be cumulative.
-                        # Keep the latest usage, don't add chunks.
-
                         if chunk_usage["available"]:
                             final_usage = chunk_usage
 
@@ -305,21 +402,12 @@ async def chat_completions(
 
                     yield "data: [DONE]\n\n"
 
-                    # Save actual usage after stream completes.
-
                     if final_usage is not None:
                         save_usage_and_settle(final_usage)
-
-                    # If usage is unavailable, reservation
-                    # remains active for reconciliation.
 
                 except Exception:
 
                     db.rollback()
-
-                    # Do not release automatically here:
-                    # provider execution may already have incurred cost.
-
                     raise
 
             return StreamingResponse(
@@ -327,17 +415,47 @@ async def chat_completions(
                 media_type="text/event-stream"
             )
 
-        # 11. Handle non-streaming response
+        # 12. Handle non-streaming response
 
         usage = extract_usage(response)
 
         if usage["available"]:
             save_usage_and_settle(usage)
 
-        # If usage is unavailable, reservation stays active
-        # for reconciliation.
+        response_data = response.model_dump()
 
-        return response.model_dump()
+        # 13. M4: Store successful response in semantic cache
+
+        if (
+            cache_allowed
+            and cache_embedding is not None
+            and cache_namespace is not None
+        ):
+
+            try:
+
+                actual_namespace = create_cache_namespace(
+                    provider=actual_provider,
+                    model=actual_model,
+                    messages=messages
+                )
+
+                await semantic_cache.set(
+                    team_id=team_id,
+                    cache_namespace=actual_namespace,
+                    embedding=cache_embedding,
+                    response=response_data
+                )
+
+            except Exception as cache_error:
+
+                print(
+                    "CACHE STORAGE ERROR:",
+                    repr(cache_error),
+                    flush=True
+                )
+
+        return response_data
 
     except HTTPException:
 
@@ -351,11 +469,17 @@ async def chat_completions(
         raise
 
     except Exception as error:
-        print("GATEWAY ERROR:", repr(error), flush=True)
+
+        print(
+            "GATEWAY ERROR:",
+            repr(error),
+            flush=True
+        )
 
         db.rollback()
 
         if reservation is not None and not provider_succeeded:
+
             release_reservation(
                 db=db,
                 reservation_id=reservation.reservation_id
@@ -363,5 +487,5 @@ async def chat_completions(
 
         raise HTTPException(
             status_code=502,
-            detail=str(error)
+            detail="Gateway provider execution failed"
         )

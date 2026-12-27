@@ -3,7 +3,7 @@ from app.providers.base import BaseProvider
 from openai import AsyncOpenAI
 
 
-class OpenAIProvider:
+class OpenAIProvider(BaseProvider):
 
     def __init__(self):
         self.client = AsyncOpenAI(
