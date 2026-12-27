@@ -21,9 +21,12 @@ class Message(BaseModel):
     tool_calls: list[dict[str, Any]] | None = None
 
 
+
 class ChatRequest(BaseModel):
     model: str
     messages: list[Message]
-    stream : bool = False
-    tools : list[Tool] | None = None
-    tool_choice : str | dict[str, Any] | None = None
+    stream: bool = False
+    tools: list[Tool] | None = None
+    tool_choice: str | dict[str, Any] | None = None
+
+    response_format: dict[str, Any] | None = None

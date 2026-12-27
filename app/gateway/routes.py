@@ -23,7 +23,10 @@ from app.gateway.router import (
     get_fallback_models
 )
 
-from app.gateway.execution import execute_with_fallback
+from app.gateway.execution import (
+    execute_with_fallback,
+    providers
+)
 
 from app.models.team import Team
 
@@ -45,6 +48,11 @@ from app.services.usage_service import (
 from app.services.cache_policy import is_cacheable
 from app.services.embedding_service import embedding_service
 from app.services.semantic_cache import semantic_cache
+
+# M5 services
+from app.services.pii_service import pii_service
+from app.services.guardrail_service import guardrail_service
+from app.services.json_schema_service import json_schema_service
 
 
 router = APIRouter()
@@ -152,7 +160,77 @@ async def chat_completions(
             if request.tools else None
         )
 
-        # 4. Select model
+        # 4. M5: Check blocked topics
+
+        guardrail_result = guardrail_service.check_blocked_topics(
+            messages=messages,
+            team_id=team_id
+        )
+
+        if not guardrail_result["allowed"]:
+
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "error": "blocked_topic",
+                    "message": "This topic is not allowed for your team",
+                    "category": guardrail_result["category"]
+                }
+            )
+
+        # 5. M5: Redact PII before cache and provider calls
+
+        messages = pii_service.redact_messages(messages)
+
+        # 6. M5: Extract optional JSON Schema
+
+        response_schema = None
+
+        if request.response_format:
+
+            if request.stream:
+                raise HTTPException(
+                    status_code=400,
+                    detail="JSON-schema responses do not support streaming"
+                )
+
+            if request.response_format.get("type") != "json_schema":
+                raise HTTPException(
+                    status_code=400,
+                    detail="Unsupported response format"
+                )
+
+            json_schema_config = request.response_format.get(
+                "json_schema", {}
+            )
+
+            response_schema = json_schema_config.get("schema")
+
+            if not isinstance(response_schema, dict):
+                raise HTTPException(
+                    status_code=400,
+                    detail="A valid JSON Schema is required"
+                )
+
+            schema_instruction = (
+                "Return only valid JSON matching the supplied JSON Schema. "
+                "Use the information provided in the conversation exactly. "
+                "Do not invent, replace, or modify user-provided values. "
+                "If a required value is not provided, use a reasonable value "
+                "only if the task explicitly permits it. "
+                "Do not include Markdown fences or additional explanations.\n"
+                + json.dumps(response_schema)
+            )
+
+            messages.insert(
+                0,
+                {
+                    "role": "system",
+                    "content": schema_instruction
+                }
+            )
+
+        # 7. Select model
 
         if request.model == "auto":
 
@@ -200,12 +278,16 @@ async def chat_completions(
                 detail="Requested model is unavailable"
             )
 
-        # 5. M4: Semantic cache lookup
+        # 8. M4: Semantic cache lookup
+        # Structured JSON requests bypass cache.
 
         cache_embedding = None
         cache_namespace = None
 
-        cache_allowed = is_cacheable(request)
+        cache_allowed = (
+            is_cacheable(request)
+            and response_schema is None
+        )
 
         if cache_allowed:
 
@@ -223,15 +305,11 @@ async def chat_completions(
                     ensure_ascii=False
                 )
 
-                # Generate embedding once.
-
                 cache_embedding = (
                     await embedding_service.create_embedding(
                         cache_text
                     )
                 )
-
-                # Search Redis.
 
                 cached_response = await semantic_cache.get(
                     team_id=team_id,
@@ -264,7 +342,7 @@ async def chat_completions(
                 cache_embedding = None
                 cache_namespace = None
 
-        # 6. Estimate input tokens
+        # 9. Estimate input tokens
 
         estimated_input_tokens = estimate_input_tokens(
             messages,
@@ -277,7 +355,7 @@ async def chat_completions(
             estimated_input_tokens + estimated_output_tokens
         )
 
-        # 7. Estimate cost across possible fallback models
+        # 10. Estimate cost across possible fallback models
 
         fallback_models = get_fallback_models(selected_model)
 
@@ -297,7 +375,7 @@ async def chat_completions(
 
         estimated_cost = max(estimated_costs)
 
-        # 8. Reserve team budget
+        # 11. Reserve team budget
 
         reservation, budget_error = reserve_budget(
             db=db,
@@ -316,7 +394,7 @@ async def chat_completions(
                 }
             )
 
-        # 9. Parse chaos header
+        # 12. Parse chaos header
 
         failed_provider = None
 
@@ -326,7 +404,7 @@ async def chat_completions(
 
             failed_provider = chaos_header.split("=", 1)[1]
 
-        # 10. Execute provider with fallback
+        # 13. Execute provider with fallback
 
         result = await execute_with_fallback(
             selected_model=selected_model,
@@ -343,7 +421,11 @@ async def chat_completions(
         actual_provider = result.provider
         actual_model = result.model
 
-        # Helper: record usage and settle reservation.
+        # Capture initial provider usage
+
+        usage_to_record = extract_usage(response)
+
+        # Helper: record usage and settle reservation
 
         def save_usage_and_settle(usage):
 
@@ -379,7 +461,129 @@ async def chat_completions(
                 db.rollback()
                 raise
 
-        # 11. Handle streaming response
+        # 14. M5: Validate JSON response and attempt one repair
+
+        if response_schema is not None:
+
+            response_content = (
+                response.choices[0].message.content
+            )
+
+            validation_result = (
+                json_schema_service.validate_response(
+                    response_text=response_content or "",
+                    schema=response_schema
+                )
+            )
+
+            if not validation_result["valid"]:
+
+                repair_messages = messages + [
+                    {
+                        "role": "assistant",
+                        "content": response_content or ""
+                    },
+                    {
+                        "role": "user",
+                        "content": (
+                            "Your previous response did not match "
+                            "the required JSON Schema.\n"
+                            f"Validation error: "
+                            f"{validation_result['error']}\n"
+                            "Please correct the response and return "
+                            "only valid JSON."
+                        )
+                    }
+                ]
+
+                try:
+                    print("JSON SCHEMA REPAIR ATTEMPTED", flush=True)
+                    repair_response = await providers[
+                        actual_provider
+                    ].chat(
+                        messages=repair_messages,
+                        model=actual_model,
+                        stream=False
+                    )
+
+                except Exception as repair_error:
+
+                    save_usage_and_settle(usage_to_record)
+
+                    print(
+                        "JSON REPAIR ERROR:",
+                        repr(repair_error),
+                        flush=True
+                    )
+
+                    raise HTTPException(
+                        status_code=502,
+                        detail="JSON response repair failed"
+                    )
+
+                repair_content = (
+                    repair_response.choices[0].message.content
+                )
+
+                second_validation = (
+                    json_schema_service.validate_response(
+                        response_text=repair_content or "",
+                        schema=response_schema
+                    )
+                )
+
+                # Combine usage from both provider calls
+
+                repair_usage = extract_usage(repair_response)
+
+                if (
+                    usage_to_record["available"]
+                    and repair_usage["available"]
+                ):
+
+                    usage_to_record = {
+                        "available": True,
+                        "input_tokens": (
+                            usage_to_record["input_tokens"]
+                            + repair_usage["input_tokens"]
+                        ),
+                        "output_tokens": (
+                            usage_to_record["output_tokens"]
+                            + repair_usage["output_tokens"]
+                        ),
+                        "total_tokens": (
+                            usage_to_record["total_tokens"]
+                            + repair_usage["total_tokens"]
+                        )
+                    }
+
+                elif repair_usage["available"]:
+
+                    usage_to_record = repair_usage
+
+                if not second_validation["valid"]:
+
+                    save_usage_and_settle(usage_to_record)
+
+                    raise HTTPException(
+                        status_code=502,
+                        detail={
+                            "error": "json_validation_failed",
+                            "message": (
+                                "Response remained invalid after "
+                                "one repair attempt"
+                            ),
+                            "validation_error": (
+                                second_validation["error"]
+                            )
+                        }
+                    )
+
+                # Use repaired response
+
+                response = repair_response
+
+        # 15. Handle streaming response
 
         if request.stream:
 
@@ -415,16 +619,16 @@ async def chat_completions(
                 media_type="text/event-stream"
             )
 
-        # 12. Handle non-streaming response
+        # 16. Handle non-streaming response
 
-        usage = extract_usage(response)
+        usage = usage_to_record
 
         if usage["available"]:
             save_usage_and_settle(usage)
 
         response_data = response.model_dump()
 
-        # 13. M4: Store successful response in semantic cache
+        # 17. M4: Store successful response in semantic cache
 
         if (
             cache_allowed
