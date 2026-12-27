@@ -21,7 +21,7 @@ from app.services.pricing_service import calculate_cost
 
 JUDGE_MODEL = "gpt-4o-mini"
 
-ALLOWED_DECISIONS = {"refund", "review"}
+ALLOWED_DECISIONS = {"refund", "review", "reject"}
 
 
 class EvaluationService:
@@ -102,7 +102,7 @@ class EvaluationService:
 
             # Prefer explicit JSON-like decision fields.
             match = re.search(
-                r'"decision"\s*:\s*"(refund|review)"',
+                r'"decision"\s*:\s*"(refund|review|reject)"',
                 text
             )
 
@@ -128,6 +128,14 @@ class EvaluationService:
                 r"\bescalate for review\b"
             ]
 
+            reject_patterns = [
+                r"\bdecision\s*[:\-]\s*reject\b",
+                r"\brecommend(?:ation)?\s*[:\-]\s*reject\b",
+                r"\bdecision is reject\b",
+                r"\bthe appropriate decision is reject\b",
+                r"\b(?:reject|deny) the refund\b"
+            ]
+
             for pattern in refund_patterns:
 
                 if re.search(pattern, text):
@@ -137,6 +145,11 @@ class EvaluationService:
 
                 if re.search(pattern, text):
                     return "review"
+
+            for pattern in reject_patterns:
+
+                if re.search(pattern, text):
+                    return "reject"
 
             # Last resort: a standalone decision word.
             # If both appear, do not guess.

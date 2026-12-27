@@ -2,25 +2,33 @@ import json
 import hashlib
 import time
 import uuid
-import os
+from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
 
 from fastapi import (
     APIRouter,
     HTTPException,
     Depends,
-    Header
+    Header,
+    Query,
+    Response
 )
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import func, case
-from pydantic import BaseModel, Field
 
 from app.core.database import get_db
 from app.core.redis import redis_client, async_redis_client
 
 from app.gateway.schemas import ChatRequest
 from app.gateway.auth import verify_api_key
+from app.gateway.ownership import (
+    owned_prompt,
+    owned_dataset,
+    owned_run,
+    require_eval_inputs
+)
 
 from app.gateway.router import (
     select_model,
@@ -34,8 +42,13 @@ from app.gateway.execution import (
 )
 
 from app.models.team import Team
-from app.models.api_key import APIKey
 from app.models.trace import Trace
+from app.models.budget_reservation import BudgetReservation
+from app.models.prompt import Prompt
+from app.models.prompt_version import PromptVersion
+from app.models.eval_dataset import EvalDataset
+from app.models.eval_case import EvalCase
+from app.models.eval_run import EvalRun
 
 from app.services.rate_limit_service import check_rate_limit
 from app.services.token_service import estimate_input_tokens
@@ -56,7 +69,6 @@ from app.services.cache_policy import is_cacheable
 from app.services.embedding_service import embedding_service
 from app.services.semantic_cache import semantic_cache
 from app.services.trace_service import publish_trace
-from app.services.api_key_service import create_api_key
 
 # M5 services
 from app.services.pii_service import pii_service
@@ -95,6 +107,13 @@ from app.services.evaluation_comparison_service import (
     evaluation_comparison_service
 )
 
+# M8 - Refund agent
+from app.gateway.refund_schemas import RefundChatRequest, RefundSettingsUpdate
+from app.services.refund_order_service import run_refund_agent
+from app.services import agent_run_service, shadow_service
+from app.services.agent_prompt_service import get_agent_prompt
+import os
+
 
 router = APIRouter()
 
@@ -110,6 +129,7 @@ async def send_trace_safely(trace_data: dict):
 
 def build_trace_data(
     request_id,
+    requested_model,
     team_id,
     api_key_id,
     provider,
@@ -128,6 +148,8 @@ def build_trace_data(
 
     return {
         "request_id": request_id,
+        "route": "/chat",
+        "requested_model": requested_model[:100],
         "team_id": team_id,
         "api_key_id": api_key_id,
         "provider": provider,
@@ -142,11 +164,6 @@ def build_trace_data(
         "status_code": status_code,
         "error_type": error_type
     }
-
-
-# ============================================================
-# M4 - CACHE METRICS AND NAMESPACE
-# ============================================================
 
 async def record_cache_metric(team_id: str, metric: str):
 
@@ -179,13 +196,106 @@ def create_cache_namespace(
     return f"{provider}:{model}:{system_hash}"
 
 
-# ============================================================
-# M1-M5 - EXISTING CHAT ENDPOINT
-# ============================================================
+
+def prepare_request(db, team_id, api_key_id, request):
+    """Checks that run before a model is chosen.
+
+    Everything here blocks, so /chat runs it in a thread. That keeps the
+    event loop free to forward the other streams.
+    """
+
+    team = (
+        db.query(Team)
+        .filter(Team.team_id == team_id)
+        .first()
+    )
+
+    if not team:
+        raise HTTPException(
+            status_code=404,
+            detail="Team not found"
+        )
+
+
+    rate_result = check_rate_limit(
+        redis_client=redis_client,
+        api_key_id=api_key_id,
+        rpm_limit=team.rpm_limit
+    )
+
+    if not rate_result["allowed"]:
+
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "error": "rate_limit_exceeded",
+                "message": "Requests per minute limit exceeded"
+            },
+            headers={
+                "Retry-After": str(
+                    max(1, rate_result["retry_after"])
+                )
+            }
+        )
+
+    # Convert messages
+
+    messages = [
+        message.model_dump(exclude_none=True)
+        for message in request.messages
+    ]
+
+    guardrail_result = guardrail_service.check_blocked_topics(
+        messages=messages,
+        team_id=team_id,
+        blocked_categories=team.blocked_categories
+    )
+
+    if not guardrail_result["allowed"]:
+
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": "blocked_topic",
+                "message": "This topic is not allowed for your team",
+                "category": guardrail_result["category"]
+            }
+        )
+
+
+    messages = pii_service.redact_messages(messages)
+
+    settings = SimpleNamespace(
+        routing_policy=team.routing_policy,
+        shadow_model=team.shadow_model,
+        shadow_percent=team.shadow_percent
+    )
+
+    # Return the connection to the pool; the model call can take seconds.
+    db.rollback()
+
+    return settings, messages
+
+
+def reserve_request_budget(db, team_id, tokens, cost):
+
+    reservation_id, error = reserve_budget(
+        db=db,
+        team_id=team_id,
+        estimated_tokens=tokens,
+        estimated_cost=cost
+    )
+
+    # Frees the connection, and the team row lock when the budget is exceeded.
+    db.rollback()
+
+    return reservation_id, error
+
 
 @router.post("/chat")
 async def chat_completions(
     request: ChatRequest,
+    http_response: Response,
     auth_context: dict = Depends(verify_api_key),
     db: Session = Depends(get_db),
     chaos_header: str | None = Header(
@@ -195,6 +305,9 @@ async def chat_completions(
 ):
 
     request_id = str(uuid.uuid4())
+    # Lets callers, such as the refund agent, find this request's trace.
+    trace_headers = {"X-Request-ID": request_id}
+    http_response.headers.update(trace_headers)
     request_start = time.perf_counter()
 
     team_id = None
@@ -210,57 +323,18 @@ async def chat_completions(
     cache_hit = False
     fallback_used = False
 
-    reservation = None
+    reservation_id = None
     provider_succeeded = False
 
     try:
 
-        # 1. Identify team and API key
 
         team_id = auth_context["team_id"]
         api_key_id = auth_context["api_key_id"]
 
-        team = (
-            db.query(Team)
-            .filter(Team.team_id == team_id)
-            .first()
+        team, messages = await run_in_threadpool(
+            prepare_request, db, team_id, api_key_id, request
         )
-
-        if not team:
-            raise HTTPException(
-                status_code=404,
-                detail="Team not found"
-            )
-
-        # 2. Enforce per-key RPM limit
-
-        rate_result = check_rate_limit(
-            redis_client=redis_client,
-            api_key_id=api_key_id,
-            rpm_limit=team.rpm_limit
-        )
-
-        if not rate_result["allowed"]:
-
-            raise HTTPException(
-                status_code=429,
-                detail={
-                    "error": "rate_limit_exceeded",
-                    "message": "Requests per minute limit exceeded"
-                },
-                headers={
-                    "Retry-After": str(
-                        max(1, rate_result["retry_after"])
-                    )
-                }
-            )
-
-        # 3. Convert messages and tools
-
-        messages = [
-            message.model_dump(exclude_none=True)
-            for message in request.messages
-        ]
 
         tools = (
             [
@@ -270,29 +344,8 @@ async def chat_completions(
             if request.tools else None
         )
 
-        # 4. M5: Check blocked topics
 
-        guardrail_result = guardrail_service.check_blocked_topics(
-            messages=messages,
-            team_id=team_id
-        )
 
-        if not guardrail_result["allowed"]:
-
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "error": "blocked_topic",
-                    "message": "This topic is not allowed for your team",
-                    "category": guardrail_result["category"]
-                }
-            )
-
-        # 5. M5: Redact PII before cache and provider calls
-
-        messages = pii_service.redact_messages(messages)
-
-        # 6. M5: Extract optional JSON Schema
 
         response_schema = None
 
@@ -340,11 +393,10 @@ async def chat_completions(
                 }
             )
 
-        # 7. Select model
 
         if request.model == "auto":
 
-            selected_model = select_model(team_id)
+            selected_model = select_model(team_id, team.routing_policy)
 
         elif request.model.startswith("openai:"):
 
@@ -388,7 +440,6 @@ async def chat_completions(
                 detail="Requested model is unavailable"
             )
 
-        # 8. M4: Semantic cache lookup
 
         cache_embedding = None
         cache_namespace = None
@@ -438,6 +489,7 @@ async def chat_completions(
                     await send_trace_safely(
                         build_trace_data(
                             request_id=request_id,
+                            requested_model=request.model,
                             team_id=team_id,
                             api_key_id=api_key_id,
                             provider=selected_model.provider,
@@ -471,9 +523,9 @@ async def chat_completions(
                 cache_embedding = None
                 cache_namespace = None
 
-        # 9. Estimate input tokens
 
-        estimated_input_tokens = estimate_input_tokens(
+        estimated_input_tokens = await run_in_threadpool(
+            estimate_input_tokens,
             messages,
             model=selected_model.model
         )
@@ -483,8 +535,6 @@ async def chat_completions(
         estimated_total_tokens = (
             estimated_input_tokens + estimated_output_tokens
         )
-
-        # 10. Estimate cost across possible fallback models
 
         fallback_models = get_fallback_models(selected_model)
 
@@ -504,13 +554,10 @@ async def chat_completions(
 
         estimated_cost = max(estimated_costs)
 
-        # 11. Reserve team budget
 
-        reservation, budget_error = reserve_budget(
-            db=db,
-            team_id=team_id,
-            estimated_tokens=estimated_total_tokens,
-            estimated_cost=estimated_cost
+        reservation_id, budget_error = await run_in_threadpool(
+            reserve_request_budget,
+            db, team_id, estimated_total_tokens, estimated_cost
         )
 
         if budget_error:
@@ -523,7 +570,6 @@ async def chat_completions(
                 }
             )
 
-        # 12. Parse chaos header
 
         failed_provider = None
 
@@ -533,7 +579,18 @@ async def chat_completions(
 
             failed_provider = chaos_header.split("=", 1)[1]
 
+        # Requests with tools are skipped: their answers depend on tool results.
+        shadow_model = (
+            team.shadow_model
+            if not tools and shadow_service.should_shadow(
+                team.shadow_model, team.shadow_percent
+            )
+            else None
+        )
+
         # 13. Execute provider with fallback
+
+        provider_start = time.perf_counter()
 
         result = await execute_with_fallback(
             selected_model=selected_model,
@@ -556,6 +613,24 @@ async def chat_completions(
         # Capture initial provider usage
 
         usage_to_record = extract_usage(response)
+
+        def start_shadow(answer, finished_at):
+
+            if shadow_model is None:
+                return
+
+            shadow_service.start(
+                shadow_model,
+                request_id=request_id,
+                team_id=team_id,
+                api_key_id=api_key_id,
+                messages=messages,
+                primary_model=actual_model,
+                primary_answer=answer or "",
+                primary_latency_ms=(finished_at - provider_start) * 1000,
+                primary_output_tokens=output_tokens,
+                primary_cost_inr=cost_inr
+            )
 
         # Helper: record usage and settle reservation
 
@@ -589,7 +664,9 @@ async def chat_completions(
                     cost_inr=actual_cost
                 )
 
-                reservation.status = "settled"
+                db.query(BudgetReservation).filter(
+                    BudgetReservation.reservation_id == reservation_id
+                ).update({"status": "settled"})
 
                 db.commit()
 
@@ -599,8 +676,6 @@ async def chat_completions(
 
                 db.rollback()
                 raise
-
-        # 14. M5: Validate JSON response and attempt one repair
 
         if response_schema is not None:
 
@@ -652,7 +727,7 @@ async def chat_completions(
 
                 except Exception as repair_error:
 
-                    save_usage_and_settle(usage_to_record)
+                    await run_in_threadpool(save_usage_and_settle, usage_to_record)
 
                     print(
                         "JSON REPAIR ERROR:",
@@ -707,7 +782,7 @@ async def chat_completions(
 
                 if not second_validation["valid"]:
 
-                    save_usage_and_settle(usage_to_record)
+                    await run_in_threadpool(save_usage_and_settle, usage_to_record)
 
                     raise HTTPException(
                         status_code=502,
@@ -725,13 +800,13 @@ async def chat_completions(
 
                 response = repair_response
 
-        # 15. Handle streaming response
-
         if request.stream:
 
             async def generate():
 
                 final_usage = None
+                settled = False
+                answer_parts = []
 
                 try:
 
@@ -742,18 +817,28 @@ async def chat_completions(
                         if chunk_usage["available"]:
                             final_usage = chunk_usage
 
+                        if shadow_model and chunk.choices:
+                            answer_parts.append(
+                                chunk.choices[0].delta.content or ""
+                            )
+
                         yield (
                             f"data: {chunk.model_dump_json()}\n\n"
                         )
 
+                    provider_end = time.perf_counter()
+
                     yield "data: [DONE]\n\n"
 
                     if final_usage is not None:
-                        save_usage_and_settle(final_usage)
+                        settled = await run_in_threadpool(save_usage_and_settle, final_usage)
+
+                    start_shadow("".join(answer_parts), provider_end)
 
                     await send_trace_safely(
                         build_trace_data(
                             request_id=request_id,
+                            requested_model=request.model,
                             team_id=team_id,
                             api_key_id=api_key_id,
                             provider=actual_provider,
@@ -776,6 +861,7 @@ async def chat_completions(
                     await send_trace_safely(
                         build_trace_data(
                             request_id=request_id,
+                            requested_model=request.model,
                             team_id=team_id,
                             api_key_id=api_key_id,
                             provider=actual_provider,
@@ -793,19 +879,34 @@ async def chat_completions(
                     )
                     raise
 
+                finally:
+
+                    # The reply had no usage or the client left. Without this
+                    # the reserved budget would stay locked until the end of
+                    # the month. Not awaited: a cancelled request cannot wait.
+                    if not settled:
+                        release_reservation(
+                            db=db,
+                            reservation_id=reservation_id
+                        )
+                        db.rollback()
+
             return StreamingResponse(
                 generate(),
-                media_type="text/event-stream"
+                media_type="text/event-stream",
+                headers=trace_headers
             )
 
-        # 16. Handle non-streaming response
+        provider_end = time.perf_counter()
 
         usage = usage_to_record
 
         if usage["available"]:
-            save_usage_and_settle(usage)
+            await run_in_threadpool(save_usage_and_settle, usage)
 
         response_data = response.model_dump()
+
+        start_shadow(response.choices[0].message.content, provider_end)
 
         # 17. M4: Store successful response in semantic cache
 
@@ -841,6 +942,7 @@ async def chat_completions(
         await send_trace_safely(
             build_trace_data(
                 request_id=request_id,
+                requested_model=request.model,
                 team_id=team_id,
                 api_key_id=api_key_id,
                 provider=actual_provider,
@@ -860,10 +962,13 @@ async def chat_completions(
 
     except HTTPException as http_error:
 
+        http_error.headers = {**(http_error.headers or {}), **trace_headers}
+
         if team_id is not None:
             await send_trace_safely(
                 build_trace_data(
                     request_id=request_id,
+                    requested_model=request.model,
                     team_id=team_id,
                     api_key_id=api_key_id,
                     provider=actual_provider,
@@ -880,11 +985,11 @@ async def chat_completions(
                 )
             )
 
-        if reservation is not None and not provider_succeeded:
+        if reservation_id is not None and not provider_succeeded:
 
             release_reservation(
                 db=db,
-                reservation_id=reservation.reservation_id
+                reservation_id=reservation_id
             )
 
         raise
@@ -901,6 +1006,7 @@ async def chat_completions(
             await send_trace_safely(
                 build_trace_data(
                     request_id=request_id,
+                    requested_model=request.model,
                     team_id=team_id,
                     api_key_id=api_key_id,
                     provider=actual_provider,
@@ -919,26 +1025,23 @@ async def chat_completions(
 
         db.rollback()
 
-        if reservation is not None and not provider_succeeded:
+        if reservation_id is not None and not provider_succeeded:
 
             release_reservation(
                 db=db,
-                reservation_id=reservation.reservation_id
+                reservation_id=reservation_id
             )
 
         raise HTTPException(
             status_code=502,
-            detail="Gateway provider execution failed"
+            detail="Gateway provider execution failed",
+            headers=trace_headers
         )
-
-
-# ============================================================
-# M6 - PROMPT REGISTRY ENDPOINTS
-# ============================================================
 
 @router.post("/api/prompts")
 def create_prompt(
     request: PromptCreate,
+    auth_context: dict = Depends(verify_api_key),
     db: Session = Depends(get_db)
 ):
 
@@ -946,6 +1049,7 @@ def create_prompt(
 
         prompt = prompt_registry_service.create_prompt(
             db=db,
+            team_id=auth_context["team_id"],
             name=request.name,
             description=request.description
         )
@@ -964,7 +1068,49 @@ def create_prompt(
         )
 
 
-@router.post("/api/prompts/{prompt_id}/versions")
+@router.get("/api/prompts")
+def list_prompts(auth_context: dict = Depends(verify_api_key), db: Session = Depends(get_db)):
+
+    team_id = auth_context["team_id"]
+
+    prompts = (
+        db.query(Prompt)
+        .filter(Prompt.team_id == team_id)
+        .order_by(Prompt.id.desc())
+        .all()
+    )
+
+    versions = (
+        db.query(PromptVersion)
+        .join(Prompt, Prompt.id == PromptVersion.prompt_id)
+        .filter(Prompt.team_id == team_id)
+        .order_by(PromptVersion.version)
+    )
+
+    versions_by_prompt = {}
+
+    for version in versions:
+        versions_by_prompt.setdefault(version.prompt_id, []).append({
+            "version_id": version.id,
+            "version": version.version,
+            "template": version.template
+        })
+
+    return {
+        "prompts": [
+            {
+                "id": prompt.id,
+                "name": prompt.name,
+                "description": prompt.description,
+                "active_version_id": prompt.active_version_id,
+                "versions": versions_by_prompt.get(prompt.id, [])
+            }
+            for prompt in prompts
+        ]
+    }
+
+
+@router.post("/api/prompts/{prompt_id}/versions", dependencies=[Depends(owned_prompt)])
 def create_prompt_version(
     prompt_id: int,
     request: PromptVersionCreate,
@@ -997,7 +1143,7 @@ def create_prompt_version(
         )
 
 
-@router.get("/api/prompts/{prompt_id}/versions")
+@router.get("/api/prompts/{prompt_id}/versions", dependencies=[Depends(owned_prompt)])
 def get_prompt_versions(
     prompt_id: int,
     db: Session = Depends(get_db)
@@ -1031,7 +1177,7 @@ def get_prompt_versions(
         )
 
 
-@router.get("/api/prompts/{prompt_id}/versions/{version_number}")
+@router.get("/api/prompts/{prompt_id}/versions/{version_number}", dependencies=[Depends(owned_prompt)])
 def get_prompt_version(
     prompt_id: int,
     version_number: int,
@@ -1062,7 +1208,7 @@ def get_prompt_version(
         )
 
 
-@router.post("/api/prompts/{prompt_id}/render/{version_number}")
+@router.post("/api/prompts/{prompt_id}/render/{version_number}", dependencies=[Depends(owned_prompt)])
 def render_prompt(
     prompt_id: int,
     version_number: int,
@@ -1097,7 +1243,7 @@ def render_prompt(
         )
 
 
-@router.post("/api/prompts/{prompt_id}/promote/{version_number}")
+@router.post("/api/prompts/{prompt_id}/promote/{version_number}", dependencies=[Depends(owned_prompt)])
 def promote_prompt_version(
     prompt_id: int,
     version_number: int,
@@ -1126,7 +1272,34 @@ def promote_prompt_version(
         )
 
 
-@router.get("/api/prompts/{prompt_id}/active")
+@router.post("/api/prompts/{prompt_id}/deactivate", dependencies=[Depends(owned_prompt)])
+def deactivate_prompt(
+    prompt_id: int,
+    db: Session = Depends(get_db)
+):
+
+    try:
+
+        prompt = prompt_registry_service.deactivate_prompt(
+            db=db,
+            prompt_id=prompt_id
+        )
+
+        return {
+            "message": "Prompt deactivated",
+            "prompt_id": prompt.id,
+            "active_version_id": prompt.active_version_id
+        }
+
+    except ValueError as error:
+
+        raise HTTPException(
+            status_code=404,
+            detail=str(error)
+        )
+
+
+@router.get("/api/prompts/{prompt_id}/active", dependencies=[Depends(owned_prompt)])
 def get_active_prompt(
     prompt_id: int,
     db: Session = Depends(get_db)
@@ -1155,18 +1328,17 @@ def get_active_prompt(
         )
 
 
-# ============================================================
-# M6 - EVALUATION DATASET ENDPOINTS
-# ============================================================
 
 @router.post("/api/evals/datasets")
 def create_eval_dataset(
     request: EvalDatasetCreate,
+    auth_context: dict = Depends(verify_api_key),
     db: Session = Depends(get_db)
 ):
 
     dataset = eval_dataset_service.create_dataset(
         db=db,
+        team_id=auth_context["team_id"],
         name=request.name,
         description=request.description
     )
@@ -1178,7 +1350,32 @@ def create_eval_dataset(
     }
 
 
-@router.post("/api/evals/datasets/{dataset_id}/cases")
+@router.get("/api/evals/datasets")
+def list_eval_datasets(auth_context: dict = Depends(verify_api_key), db: Session = Depends(get_db)):
+
+    rows = (
+        db.query(EvalDataset, func.count(EvalCase.id))
+        .outerjoin(EvalCase, EvalCase.dataset_id == EvalDataset.id)
+        .filter(EvalDataset.team_id == auth_context["team_id"])
+        .group_by(EvalDataset.id)
+        .order_by(EvalDataset.id.desc())
+        .all()
+    )
+
+    return {
+        "datasets": [
+            {
+                "id": dataset.id,
+                "name": dataset.name,
+                "description": dataset.description,
+                "case_count": case_count
+            }
+            for dataset, case_count in rows
+        ]
+    }
+
+
+@router.post("/api/evals/datasets/{dataset_id}/cases", dependencies=[Depends(owned_dataset)])
 def add_eval_cases(
     dataset_id: int,
     request: EvalCasesCreate,
@@ -1208,15 +1405,16 @@ def add_eval_cases(
         )
 
 
-# ============================================================
-# M6 - EVALUATION RUN ENDPOINTS
-# ============================================================
-
 @router.post("/api/evals/run")
 async def run_evaluation(
     request: EvalRunCreate,
+    auth_context: dict = Depends(verify_api_key),
     db: Session = Depends(get_db)
 ):
+
+    require_eval_inputs(
+        db, auth_context["team_id"], [request.prompt_version_id], request.dataset_id
+    )
 
     try:
 
@@ -1271,7 +1469,42 @@ async def run_evaluation(
         )
 
 
-@router.get("/api/evals/runs/{run_id}")
+@router.get("/api/evals/runs")
+def list_eval_runs(
+    limit: int = Query(default=50, ge=1, le=200),
+    auth_context: dict = Depends(verify_api_key),
+    db: Session = Depends(get_db)
+):
+    """Return the most recent evaluation runs, newest first."""
+
+    rows = (
+        db.query(EvalRun, PromptVersion.version, Prompt.name, EvalDataset.name)
+        .join(PromptVersion, PromptVersion.id == EvalRun.prompt_version_id)
+        .join(Prompt, Prompt.id == PromptVersion.prompt_id)
+        .join(EvalDataset, EvalDataset.id == EvalRun.dataset_id)
+        .filter(Prompt.team_id == auth_context["team_id"])
+        .order_by(EvalRun.id.desc())
+        .limit(limit)
+        .all()
+    )
+
+    return {
+        "runs": [
+            {
+                "id": run.id,
+                "prompt_name": prompt_name,
+                "version": version,
+                "dataset_name": dataset_name,
+                "model": run.model,
+                "status": run.status,
+                "created_at": run.created_at
+            }
+            for run, version, prompt_name, dataset_name in rows
+        ]
+    }
+
+
+@router.get("/api/evals/runs/{run_id}", dependencies=[Depends(owned_run)])
 def get_evaluation_results(
     run_id: int,
     db: Session = Depends(get_db)
@@ -1295,8 +1528,13 @@ def get_evaluation_results(
 @router.post("/api/evals/compare")
 async def compare_prompt_versions(
     request: EvalComparisonRequest,
+    auth_context: dict = Depends(verify_api_key),
     db: Session = Depends(get_db)
 ):
+
+    require_eval_inputs(
+        db, auth_context["team_id"], request.prompt_version_ids, request.dataset_id
+    )
 
     try:
 
@@ -1323,75 +1561,6 @@ async def compare_prompt_versions(
         )
 
 
-
-# ============================================================
-# EVALUATION / TEST HOOKS
-# ============================================================
-
-class EvalTeamCreate(BaseModel):
-    team_name: str = "Evaluation Team"
-    rpm: int | None = Field(default=None, ge=1, le=100000)
-    budget_inr: int | None = Field(default=None, ge=1)
-    blocked_topics: list[str] | None = None
-
-
-def ensure_eval_hooks_enabled():
-    enabled = os.getenv("ENABLE_EVAL_HOOKS", "false").strip().lower()
-    if enabled not in {"1", "true", "yes", "on"}:
-        raise HTTPException(
-            status_code=404,
-            detail="Evaluation hooks are disabled"
-        )
-
-
-@router.post("/api/eval/team")
-def create_eval_team(
-    request: EvalTeamCreate,
-    db: Session = Depends(get_db)
-):
-    """Create a test team and issue its API key once. Enable with env flag."""
-    ensure_eval_hooks_enabled()
-
-    team_id = f"team_{uuid.uuid4().hex[:12]}"
-    team = Team(
-        team_id=team_id,
-        team_name=request.team_name,
-        monthly_token_budget=1_000_000,
-        monthly_budget_inr=request.budget_inr or 10_000,
-        rpm_limit=request.rpm or 60,
-    )
-
-    try:
-        db.add(team)
-        db.flush()
-        raw_key, key_record = create_api_key(
-            db=db,
-            team_id=team_id,
-            name="Evaluation API key"
-        )
-        db.commit()
-        return {
-            "team_id": team_id,
-            "api_key_id": key_record.api_key_id,
-            "api_key": raw_key,
-            "message": "Store this API key securely. It will not be shown again."
-        }
-    except Exception:
-        db.rollback()
-        raise
-
-
-@router.get("/api/eval/providers")
-def get_eval_providers():
-    ensure_eval_hooks_enabled()
-    return {
-        "providers": sorted({model.provider for model in MODEL_CATALOGUE if model.enabled})
-    }
-
-
-# ============================================================
-# M7 - OBSERVABILITY DASHBOARD ENDPOINTS
-# ============================================================
 
 @router.get("/api/dashboard/metrics")
 def get_dashboard_metrics(
@@ -1484,6 +1653,51 @@ def get_dashboard_metrics(
     }
 
 
+@router.get("/api/dashboard/traces")
+def list_traces(
+    hours: int = Query(default=24, ge=1, le=720),
+    limit: int = Query(default=50, ge=1, le=200),
+    auth_context: dict = Depends(verify_api_key),
+    db: Session = Depends(get_db)
+):
+    """The authenticated team's most recent gateway requests, newest first."""
+
+    start_time = datetime.now(timezone.utc) - timedelta(hours=hours)
+
+    traces = (
+        db.query(Trace)
+        .filter(
+            Trace.team_id == auth_context["team_id"],
+            Trace.created_at >= start_time
+        )
+        .order_by(Trace.created_at.desc(), Trace.id.desc())
+        .limit(limit)
+        .all()
+    )
+
+    return {
+        "traces": [
+            {
+                "request_id": trace.request_id,
+                "route": trace.route,
+                "requested_model": trace.requested_model,
+                "provider": trace.provider,
+                "model": trace.model,
+                "input_tokens": trace.input_tokens,
+                "output_tokens": trace.output_tokens,
+                "cost_inr": float(trace.cost_inr or 0),
+                "latency_ms": trace.latency_ms,
+                "cache_hit": trace.cache_hit,
+                "fallback_used": trace.fallback_used,
+                "status_code": trace.status_code,
+                "error_type": trace.error_type,
+                "created_at": trace.created_at
+            }
+            for trace in traces
+        ]
+    }
+
+
 @router.get("/api/dashboard/spend-by-team")
 def get_spend_by_team(
     hours: int = 24,
@@ -1531,3 +1745,146 @@ def get_spend_by_team(
             for row in rows
         ]
     }
+
+
+
+@router.post("/api/refund/chat")
+async def refund_agent_chat(
+    request: RefundChatRequest,
+    auth_context: dict = Depends(verify_api_key),
+    authorization: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+):
+    """Customer-facing refund agent; all LLM requests go through /chat."""
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Bearer API key is required")
+
+    gateway_url = os.getenv("TOMATO_GATEWAY_URL", "http://127.0.0.1:8000")
+    team_id = auth_context["team_id"]
+    started = time.perf_counter()
+    steps = []
+
+    def save(**outcome):
+        return agent_run_service.save_run(
+            db=db,
+            team_id=team_id,
+            message=request.message,
+            steps=steps,
+            latency_ms=(time.perf_counter() - started) * 1000,
+            **outcome,
+        )
+
+    try:
+        prompt = get_agent_prompt(db, team_id)
+        steps.append({
+            "type": "prompt",
+            "name": prompt["prompt_name"] if prompt["version"] else None,
+            "version": prompt["version"],
+        })
+        result = await run_refund_agent(
+            db=db,
+            message=request.message,
+            authorization=authorization,
+            gateway_url=gateway_url,
+            model=request.model,
+            steps=steps,
+            system_prompt=prompt["text"],
+        )
+    except HTTPException as error:
+        save(error=f"HTTP {error.status_code}: {json.dumps(error.detail)}")
+        raise
+    except Exception as error:
+        print("REFUND AGENT ERROR:", repr(error), flush=True)
+        save(error=type(error).__name__)
+        raise HTTPException(status_code=502, detail="The refund agent failed")
+
+    return {
+        "reply": result["reply"],
+        "team_id": team_id,
+        "tool_calls": result["tool_calls"],
+        "run_id": save(reply=result["reply"]),
+    }
+
+
+@router.get("/api/refund/settings")
+def get_refund_settings(
+    auth_context: dict = Depends(verify_api_key),
+    db: Session = Depends(get_db),
+):
+    """Which prompt and version the refund agent uses right now."""
+
+    return get_agent_prompt(db, auth_context["team_id"])
+
+
+@router.put("/api/refund/settings")
+def update_refund_settings(
+    request: RefundSettingsUpdate,
+    auth_context: dict = Depends(verify_api_key),
+    db: Session = Depends(get_db),
+):
+    """Connect a prompt to the refund agent, or null for the built-in text."""
+
+    team_id = auth_context["team_id"]
+
+    if request.prompt_id is not None:
+        owned_prompt(request.prompt_id, auth_context, db)
+
+    team = db.query(Team).filter(Team.team_id == team_id).one()
+    team.agent_prompt_id = request.prompt_id
+    db.flush()
+
+    # Raises, and so saves nothing, if the active version can't be used.
+    settings = get_agent_prompt(db, team_id)
+    db.commit()
+
+    return settings
+
+
+@router.get("/api/dashboard/shadow")
+def get_shadow_report(
+    hours: int = Query(default=168, ge=1, le=720),
+    auth_context: dict = Depends(verify_api_key),
+    db: Session = Depends(get_db),
+):
+    """Live model against candidate, measured on the same requests."""
+
+    team_id = auth_context["team_id"]
+    team = db.query(Team).filter(Team.team_id == team_id).one()
+
+    return {
+        "shadow_model": team.shadow_model,
+        "shadow_percent": team.shadow_percent,
+        "comparisons": shadow_service.report(db, team_id, hours),
+    }
+
+
+@router.get("/api/refund/orders", dependencies=[Depends(verify_api_key)])
+def list_refund_orders(db: Session = Depends(get_db)):
+    """The mock orders database, with each order's refund eligibility."""
+
+    return {"orders": agent_run_service.list_orders(db)}
+
+
+@router.get("/api/refund/runs")
+def list_refund_runs(
+    limit: int = Query(default=20, ge=1, le=100),
+    auth_context: dict = Depends(verify_api_key),
+    db: Session = Depends(get_db),
+):
+    return {"runs": agent_run_service.list_runs(db, auth_context["team_id"], limit)}
+
+
+@router.get("/api/refund/runs/{run_id}")
+def get_refund_run(
+    run_id: str,
+    auth_context: dict = Depends(verify_api_key),
+    db: Session = Depends(get_db),
+):
+    """One agent run with every step, joined to its gateway traces."""
+
+    run = agent_run_service.get_run(db, auth_context["team_id"], run_id)
+
+    if run is None:
+        raise HTTPException(status_code=404, detail="Agent run not found")
+
+    return run

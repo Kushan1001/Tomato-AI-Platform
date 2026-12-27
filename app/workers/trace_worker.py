@@ -46,6 +46,8 @@ async def process_trace(event):
             request_id=event["request_id"],
             team_id=event["team_id"],
             api_key_id=event.get("api_key_id"),
+            route=event.get("route"),
+            requested_model=event.get("requested_model"),
             provider=event.get("provider"),
             model=event.get("model"),
             input_tokens=event.get("input_tokens", 0),

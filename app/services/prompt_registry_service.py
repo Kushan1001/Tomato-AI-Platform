@@ -9,13 +9,14 @@ class PromptRegistryService:
     def create_prompt(
         self,
         db: Session,
+        team_id: str,
         name: str,
         description: str | None = None
     ):
 
         existing_prompt = (
             db.query(Prompt)
-            .filter(Prompt.name == name)
+            .filter(Prompt.team_id == team_id, Prompt.name == name)
             .first()
         )
 
@@ -23,6 +24,7 @@ class PromptRegistryService:
             raise ValueError("Prompt already exists")
 
         prompt = Prompt(
+            team_id=team_id,
             name=name,
             description=description
         )
@@ -172,6 +174,25 @@ class PromptRegistryService:
         )
 
         prompt.active_version_id = version.id
+
+        db.commit()
+        db.refresh(prompt)
+
+        return prompt
+
+    def deactivate_prompt(self, db: Session, prompt_id: int):
+        """Leave the prompt with no active version. Its versions are kept."""
+
+        prompt = (
+            db.query(Prompt)
+            .filter(Prompt.id == prompt_id)
+            .first()
+        )
+
+        if not prompt:
+            raise ValueError("Prompt not found")
+
+        prompt.active_version_id = None
 
         db.commit()
         db.refresh(prompt)

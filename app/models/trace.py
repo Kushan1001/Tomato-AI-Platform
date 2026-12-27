@@ -29,6 +29,10 @@ class Trace(Base):
     team_id = Column(String(100), nullable=False, index=True)
     api_key_id = Column(String(100), nullable=True)
 
+    # Endpoint called, and the model the caller asked for ("auto" or a fixed one).
+    route = Column(String(100), nullable=True)
+    requested_model = Column(String(100), nullable=True)
+
     provider = Column(String(50), nullable=True)
     model = Column(String(100), nullable=True)
 

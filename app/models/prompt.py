@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, DateTime
+from sqlalchemy import Column, ForeignKey, Integer, String, DateTime, UniqueConstraint
 from sqlalchemy.sql import func
 
 from app.core.database import Base
@@ -7,10 +7,15 @@ from app.core.database import Base
 class Prompt(Base):
 
     __tablename__ = "prompts"
+    __table_args__ = (
+        UniqueConstraint("team_id", "name", name="uq_prompts_team_id_name"),
+    )
 
     id = Column(Integer, primary_key=True, index=True)
 
-    name = Column(String(200), unique=True, nullable=False)
+    team_id = Column(String(100), ForeignKey("teams.team_id"), nullable=True, index=True)
+
+    name = Column(String(200), nullable=False)
 
     description = Column(String(500), nullable=True)
 

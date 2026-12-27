@@ -1,5 +1,5 @@
 
-from app.core.blocked_topics import BLOCKED_TOPICS
+from app.core.blocked_topics import BLOCKED_TOPICS, MASTER_BLOCKED_TOPICS
 
 
 class GuardrailService:
@@ -7,10 +7,21 @@ class GuardrailService:
     def check_blocked_topics(
         self,
         messages: list[dict],
-        team_id: str
+        team_id: str,
+        blocked_categories: list[str] | None = None
     ) -> dict:
 
-        team_topics = BLOCKED_TOPICS.get(team_id, {})
+        # Teams without their own entry get the full list.
+        # Map a team to {} in BLOCKED_TOPICS to exempt it.
+        team_topics = BLOCKED_TOPICS.get(team_id, MASTER_BLOCKED_TOPICS)
+
+        # Categories chosen in the admin UI; None means all of them.
+        if blocked_categories is not None:
+            team_topics = {
+                category: topics
+                for category, topics in team_topics.items()
+                if category in blocked_categories
+            }
 
         if not team_topics:
             return {

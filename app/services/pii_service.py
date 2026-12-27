@@ -1,5 +1,7 @@
 
-from collections import Counter
+import hashlib
+import threading
+from collections import Counter, OrderedDict
 
 from presidio_analyzer import (
     AnalyzerEngine,
@@ -8,6 +10,9 @@ from presidio_analyzer import (
 )
 from presidio_anonymizer import AnonymizerEngine
 from presidio_anonymizer.entities import OperatorConfig
+
+
+REDACTION_CACHE_SIZE = 2048
 
 
 class PIIService:
@@ -22,6 +27,17 @@ class PIIService:
 
         # Register custom Indian recognizers
         self._register_custom_recognizers()
+
+        # Nothing here uses sentence structure, and parsing it is slow.
+        self.analyzer.nlp_engine.nlp["en"].disable_pipe("parser")
+
+        # System prompts and chat history repeat on every request. Keyed by
+        # hash so that no unredacted text is kept in memory.
+        self._redacted = OrderedDict()
+
+        # Scanning is pure CPU work, so scans in parallel threads only slow
+        # each other and the event loop down.
+        self._scan_lock = threading.Lock()
 
     def _register_custom_recognizers(self):
 
@@ -71,6 +87,28 @@ class PIIService:
 
         if not text:
             return text
+
+        key = (
+            hashlib.sha256(text.encode("utf-8", "surrogatepass")).digest(),
+            tuple(entities or ())
+        )
+        cached = self._redacted.get(key)
+        if cached is not None:
+            return cached
+
+        with self._scan_lock:
+            redacted = self._redact(text, entities)
+
+        self._redacted[key] = redacted
+        while len(self._redacted) > REDACTION_CACHE_SIZE:
+            try:
+                self._redacted.popitem(last=False)
+            except KeyError:
+                break  # Another thread emptied it first.
+
+        return redacted
+
+    def _redact(self, text: str, entities=None):
 
         results = self.detect_pii(
             text=text,

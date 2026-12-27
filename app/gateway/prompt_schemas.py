@@ -38,6 +38,6 @@ class EvalRunCreate(BaseModel):
 
 
 class EvalComparisonRequest(BaseModel):
-    prompt_version_ids: list[int] = Field(min_length=2)
+    prompt_version_ids: list[int] = Field(min_length=1)
     dataset_id: int
-    models: list[str] = Field(min_length=2)
+    models: list[str] = Field(min_length=1)

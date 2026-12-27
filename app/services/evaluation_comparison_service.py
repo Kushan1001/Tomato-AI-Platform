@@ -14,14 +14,9 @@ class EvaluationComparisonService:
         models
     ):
 
-        if len(prompt_version_ids) < 2:
+        if len(prompt_version_ids) * len(models) < 2:
             raise ValueError(
-                "At least two prompt versions are required"
-            )
-
-        if len(models) < 2:
-            raise ValueError(
-                "At least two models are required"
+                "Choose at least two versions or two models to compare"
             )
 
         if len(prompt_version_ids) != len(set(prompt_version_ids)):

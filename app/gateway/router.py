@@ -47,11 +47,16 @@ TEAM_ROUTING_POLICIES = {
 }
 
 
-def select_model(team_id: str):
-    policy = TEAM_ROUTING_POLICIES.get(
-        team_id,
-        DEFAULT_ROUTING_POLICY,
-    )
+ROUTING_POLICIES = ["cheapest", "fastest", "best_quality"]
+
+
+def get_routing_policy(team_id: str, policy: str | None = None) -> str:
+    return policy or TEAM_ROUTING_POLICIES.get(team_id, DEFAULT_ROUTING_POLICY)
+
+
+def select_model(team_id: str, policy: str | None = None):
+
+    policy = get_routing_policy(team_id, policy)
 
     available_models = [
         model for model in MODEL_CATALOGUE

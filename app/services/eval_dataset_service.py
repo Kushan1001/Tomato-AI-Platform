@@ -9,11 +9,13 @@ class EvalDatasetService:
     def create_dataset(
         self,
         db: Session,
+        team_id: str,
         name: str,
         description: str | None = None
     ):
 
         dataset = EvalDataset(
+            team_id=team_id,
             name=name,
             description=description
         )

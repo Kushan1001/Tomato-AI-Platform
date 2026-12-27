@@ -1,7 +1,7 @@
 
 from decimal import Decimal
 
-from sqlalchemy import func
+from sqlalchemy import func, select
 
 from app.models.team import Team
 from app.models.usage import UsageLog
@@ -35,6 +35,8 @@ def reserve_budget(db, team_id, estimated_tokens, estimated_cost):
 
     Locking the team row prevents concurrent requests from
     simultaneously reserving the same available budget.
+
+    Returns (reservation_id, None) or (None, error).
     """
 
     try:
@@ -48,37 +50,42 @@ def reserve_budget(db, team_id, estimated_tokens, estimated_cost):
         if not team:
             raise ValueError("Team not found")
 
-        month_start = db.query(
-            func.date_trunc("month", func.now())
-        ).scalar()
+        # One query, because every other request of the team waits for this lock.
+        month_start = func.date_trunc("month", func.now())
 
-        actual_usage = get_monthly_usage(db, team_id)
-
-        reserved = db.query(
-            func.coalesce(
-                func.sum(BudgetReservation.estimated_tokens), 0
-            ),
-            func.coalesce(
-                func.sum(BudgetReservation.estimated_cost_inr), 0
+        def month_total(column, *conditions):
+            return (
+                select(func.coalesce(func.sum(column), 0))
+                .where(*conditions)
+                .scalar_subquery()
             )
-        ).filter(
+
+        used = (
+            UsageLog.team_id == team_id,
+            UsageLog.created_at >= month_start
+        )
+        reserved = (
             BudgetReservation.team_id == team_id,
             BudgetReservation.status == "reserved",
             BudgetReservation.created_at >= month_start
-        ).first()
+        )
 
-        reserved_tokens = int(reserved[0])
-        reserved_cost = Decimal(str(reserved[1]))
+        used_tokens, used_cost, reserved_tokens, reserved_cost = db.execute(
+            select(
+                month_total(UsageLog.total_tokens, *used),
+                month_total(UsageLog.cost_inr, *used),
+                month_total(BudgetReservation.estimated_tokens, *reserved),
+                month_total(BudgetReservation.estimated_cost_inr, *reserved)
+            )
+        ).one()
 
         projected_tokens = (
-            actual_usage["total_tokens"]
-            + reserved_tokens
-            + estimated_tokens
+            int(used_tokens) + int(reserved_tokens) + estimated_tokens
         )
 
         projected_cost = (
-            actual_usage["total_cost_inr"]
-            + reserved_cost
+            Decimal(str(used_cost))
+            + Decimal(str(reserved_cost))
             + Decimal(str(estimated_cost))
         )
 
@@ -96,10 +103,11 @@ def reserve_budget(db, team_id, estimated_tokens, estimated_cost):
         )
 
         db.add(reservation)
+        db.flush()
+        reservation_id = reservation.reservation_id
         db.commit()
-        db.refresh(reservation)
 
-        return reservation, None
+        return reservation_id, None
 
     except Exception:
         db.rollback()

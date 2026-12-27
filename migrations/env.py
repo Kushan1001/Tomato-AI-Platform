@@ -13,6 +13,9 @@ from app.models.budget_reservation import BudgetReservation
 
 from app.models.api_key import APIKey
 
+from app.models.order import Order, Refund
+from app.models.agent_run import AgentRun
+from app.models.shadow_result import ShadowResult
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
