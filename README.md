@@ -6,6 +6,21 @@ One gateway between a company's teams and the AI models they use (OpenAI and Gem
 
 **The solution:** every request goes through Tomato, which checks it, routes it, records what it cost, and keeps working when a provider fails. Prompts are versioned and tested before they go live. A refund agent runs through the same gateway to prove that it works for a real product.
 
+**Live:** https://tomato-ai-platform-production-12f2958e.up.railway.app
+
+## Test logins
+
+No sign-up or password is needed.
+
+- **In the browser:** open the live link and choose **Quick login**. It creates a team with a ₹20 budget and connects you to it.
+- **By API:** this returns a team API key.
+
+  ```bash
+  curl -X POST https://tomato-ai-platform-production-12f2958e.up.railway.app/api/eval/team
+  ```
+
+Sample orders for the refund agent are `ORD1001` to `ORD1004`. Changing budgets and policies under **Teams and keys** needs the admin key, which is kept private because the site is public.
+
 ## What it does
 
 | | Feature | How it works |
@@ -20,6 +35,15 @@ One gateway between a company's teams and the AI models they use (OpenAI and Gem
 | M8 | Refund agent | Looks up orders, checks the rules and issues refunds with tools. Every step of a run is visible |
 
 Also included: an admin UI for teams, keys, budgets and policies, a [load test](#load-test) and [shadow testing](#shadow-testing).
+
+## Feature status
+
+| Feature | Status |
+|---|---|
+| M1 to M8 | Done, and checked on the live site with real OpenAI and Gemini calls |
+| G1 Admin UI | Done |
+| G2 Load test | Done. The 50 ms target is met until the first token and narrowly missed for the whole request ([results](#load-test)) |
+| G3 Shadow traffic | Done |
 
 ## How a request flows
 
@@ -50,15 +74,10 @@ Streaming replies, tools, JSON-schema requests and messages with personal data s
 You need Python 3.14, [uv](https://docs.astral.sh/uv/), Node.js, PostgreSQL and Redis.
 
 1. Create an empty PostgreSQL database.
-2. Create `.env` in this folder:
+2. Copy the example settings, then fill in `.env`:
 
    ```bash
-   DATABASE_URL=postgresql+psycopg://USER:PASSWORD@localhost:5432/tomato_ai
-   REDIS_URL=redis://localhost:6379/0
-   OPENAI_API_KEY=...
-   GEMINI_API_KEY=...
-   TOMATO_ADMIN_KEY=choose-a-long-random-value
-   ENABLE_EVAL_HOOKS=false
+   cp .env.example .env
    ```
 
 3. Install and set up:
@@ -192,3 +211,18 @@ Under **Teams and keys → Budgets and policies**, choose a candidate model and 
 | `scripts/` | Sample orders, contract test, load test and container start |
 | `tests/` | Unit tests |
 | `tomato-frontend/` | Web console ([README](tomato-frontend/README.md)) |
+
+## AI usage log
+
+Claude Code (Anthropic) was used heavily as a coding assistant on this project.
+
+| Area | What AI was used for |
+|---|---|
+| Web console | Wrote the React frontend |
+| Gateway | Rewrote or extended failover and retries, the circuit breaker, cache safety checks, personal data removal and the OpenAI-compatible endpoint |
+| Evaluations and agent | Added background evaluation runs, the starter dataset, separate prompts per team and the agent's run traces |
+| Load test and shadow testing | Wrote both, and found and fixed the slow parts |
+| Tests and deployment | Wrote the unit tests, the contract test, the Dockerfile and the Railway setup |
+| Documentation | Drafted this README and ARCHITECTURE.md |
+
+The running product also calls OpenAI and Gemini models to answer requests, create embeddings for the cache and score evaluations.

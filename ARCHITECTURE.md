@@ -32,6 +32,43 @@ flowchart LR
 
 On the live deployment, one container runs the web processes and both workers (`scripts/start.sh`). PostgreSQL and Redis are separate services.
 
+## Data model
+
+```mermaid
+erDiagram
+    teams ||--o{ api_keys : has
+    teams ||--o{ budget_reservations : reserves
+    teams ||--o{ usage_logs : spends
+    teams ||--o{ traces : produces
+    teams ||--o{ agent_runs : runs
+    teams ||--o{ shadow_results : compares
+    teams ||--o{ prompts : owns
+    teams ||--o{ eval_datasets : owns
+    prompts ||--o{ prompt_versions : has
+    eval_datasets ||--o{ eval_cases : has
+    eval_datasets ||--o{ eval_runs : "tested in"
+    prompt_versions ||--o{ eval_runs : "scored by"
+    eval_runs ||--o{ eval_results : has
+    eval_cases ||--o{ eval_results : "checked in"
+    orders ||--o{ refunds : has
+```
+
+| Table | What it holds |
+|---|---|
+| `teams` | Budgets, rate limit, routing policy, blocked topics and shadow settings |
+| `api_keys` | Key hashes only, never the keys |
+| `budget_reservations` | Money and tokens held while a call is running |
+| `usage_logs` | The real tokens and cost of each call |
+| `traces` | Provider, model, latency, cost, cache hit and failover for each request, with no message text |
+| `prompts`, `prompt_versions` | Templates and variables. `prompts.active_version_id` is the live version, so promoting one only changes that value |
+| `eval_datasets`, `eval_cases` | Test inputs and expected answers |
+| `eval_runs`, `eval_results` | Scores for each run and each case |
+| `agent_runs` | Every step of a refund conversation |
+| `shadow_results` | Live and candidate models compared |
+| `orders`, `refunds` | The sample shop |
+
+Traces, usage, agent runs and shadow results store the team ID without a database foreign key. Redis holds only short-lived data: rate limits, cached answers and queues.
+
 ## The hot path, and where it ends
 
 The hot path is the work a caller waits for:
