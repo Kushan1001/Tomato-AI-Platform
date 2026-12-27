@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ChartNoAxesColumn, Copy, FileText, FlaskConical, KeyRound, MessageSquare, ReceiptIndianRupee } from "lucide-react";
-import { api } from "./api.js";
+import { api, post } from "./api.js";
 import { Button, ErrorNote, Field, useAction } from "./ui.jsx";
 import Overview from "./pages/Overview.jsx";
 import Playground from "./pages/Playground.jsx";
@@ -58,11 +58,18 @@ function Connect({ connect }) {
   const [key, setKey] = useState("");
   const { busy, error, run } = useAction();
   const submit = (e) => { e.preventDefault(); run("connect", () => connect(key.trim())); };
+  // Only offered when the server allows self-service teams (ENABLE_EVAL_HOOKS).
+  const [quick, setQuick] = useState(false);
+  useEffect(() => { api("/api/eval/providers").then((r) => setQuick(Array.isArray(r.providers)), () => {}); }, []);
+  const quickLogin = () => run("quick", async () => connect((await post("/api/eval/team", {})).api_key));
   return (
     <section className="connect">
       <div>
         <h2>Connect a team to begin</h2>
-        <a href="#teams">Create an API key</a>
+        <div className="quick">
+          {quick && <Button busy={busy === "quick"} disabled={busy} onClick={quickLogin}>Quick login</Button>}
+          <a href="#teams">Create an API key</a>
+        </div>
       </div>
       <form onSubmit={submit}>
         <Field label="Team API key" type="password" autoComplete="off" placeholder="tomato_…" value={key} onChange={(e) => setKey(e.target.value)} />

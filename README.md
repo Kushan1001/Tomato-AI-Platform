@@ -112,7 +112,7 @@ The `Dockerfile` builds the console and runs everything in one container: databa
 
 1. Create a Railway project from this repository, then add PostgreSQL and Redis to it.
 2. On the app service, set `DATABASE_URL`, `REDIS_URL`, `OPENAI_API_KEY`, `GEMINI_API_KEY` and `TOMATO_ADMIN_KEY`.
-3. Generate a public domain. Managing teams in the console asks for the admin key.
+3. Generate a public domain. Managing teams in the console asks for the admin key. **Quick login** needs no key: it creates a small-budget team and connects to it, and appears only when `ENABLE_EVAL_HOOKS=true`.
 
 `ENABLE_EVAL_HOOKS=true` turns on two public test endpoints, `POST /api/eval/team` and `GET /api/eval/providers`. Anyone can then create a small-budget team and spend from your provider accounts, so set spending limits there and leave it off otherwise.
 

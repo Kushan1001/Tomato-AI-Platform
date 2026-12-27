@@ -97,14 +97,14 @@ def _order_dict(order: Order) -> dict:
 
 
 def get_order(db: Session, order_id: str) -> dict:
-    order = db.query(Order).filter(Order.order_id == order_id.strip()).first()
+    order = db.query(Order).filter(Order.order_id == order_id.strip().upper()).first()
     if not order:
         return {"found": False, "message": "Order not found."}
     return {"found": True, "order": _order_dict(order)}
 
 
 def check_refund_eligibility(db: Session, order_id: str) -> dict:
-    order = db.query(Order).filter(Order.order_id == order_id.strip()).first()
+    order = db.query(Order).filter(Order.order_id == order_id.strip().upper()).first()
     if not order:
         return {"eligible": False, "reason": "Order not found."}
 
@@ -136,7 +136,7 @@ def process_refund(db: Session, order_id: str, reason: str | None = None) -> dic
     if not eligibility["eligible"]:
         return {"processed": False, "reason": eligibility["reason"]}
 
-    order = db.query(Order).filter(Order.order_id == order_id.strip()).with_for_update().first()
+    order = db.query(Order).filter(Order.order_id == order_id.strip().upper()).with_for_update().first()
     # Recheck after obtaining the row lock to reduce duplicate-refund races.
     eligibility = check_refund_eligibility(db, order_id)
     if not eligibility["eligible"]:
@@ -166,7 +166,7 @@ def process_refund(db: Session, order_id: str, reason: str | None = None) -> dic
 
 
 def get_refund_status(db: Session, order_id: str) -> dict:
-    refund = db.query(Refund).filter(Refund.order_id == order_id.strip()).order_by(Refund.created_at.desc()).first()
+    refund = db.query(Refund).filter(Refund.order_id == order_id.strip().upper()).order_by(Refund.created_at.desc()).first()
     if not refund:
         return {"found": False, "message": "No refund record exists for this order."}
     return {
