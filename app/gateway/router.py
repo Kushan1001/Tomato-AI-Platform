@@ -27,7 +27,7 @@ MODEL_CATALOGUE = [
 
     ModelOption(
         provider="gemini",
-        model="gemini-2.5-flash",
+        model="gemini-3.5-flash-lite",
         cost_score=1.0,
         estimated_latency_ms=450,
         quality_score=7.5,

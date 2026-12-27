@@ -12,4 +12,9 @@ class Settings:
         'APP_NAME', 'Tomato AI Gateway'
     )
 
+    DATABASE_URL = os.getenv("DATABASE_URL")
+
+    REDIS_URL = os.getenv("REDIS_URL")
+    
+
 settings = Settings()
