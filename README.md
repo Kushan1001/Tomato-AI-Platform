@@ -100,6 +100,19 @@ curl http://localhost:8000/chat \
 
 `model` is `auto`, `openai:gpt-4o-mini` or `gemini:gemini-3.5-flash-lite`. Add `"stream": true` to stream the reply. All endpoints are listed at `http://localhost:8000/docs`.
 
+## Refund agent tools
+
+The agent runs through the gateway and works on a sample orders database. The model chooses which tool to call, the backend runs it, and the result goes back to the model.
+
+| Tool | What it does |
+|---|---|
+| `get_order` | Looks up an order by its ID |
+| `check_refund_eligibility` | Checks whether the order can be refunded |
+| `process_refund` | Checks the rules again, then issues the refund |
+| `get_refund_status` | Shows the latest refund status of an order |
+
+An order can be refunded once, after delivery and within 30 days of it. Each run's trace shows the instructions used, every model call, every tool call and its result.
+
 ## Design choices
 
 - **Reserve the budget first.** Checking the budget only after a call lets parallel requests all pass. The gateway reserves an estimate under a database lock, then records the real cost.
@@ -122,8 +135,6 @@ Results on 27 December 2026, 500 requests per run, none failed:
 |---|---|---|---|---|
 | 8 | 29.2 ms | 53.4 ms | 81.2 ms | Narrowly missed |
 | 4 | 30.5 ms | 63.5 ms | 77.5 ms | Missed |
-
-**The target is not reliably met on this machine.** Results move with its temperature: 8 processes also gave a p95 of 46.2 ms in a 350-request run, and 87.4 ms while the laptop was hot. The machine was a laptop on battery power (Intel i7-9750H, 6 cores, macOS), which also ran the test client, the fake model, PostgreSQL and Redis.
 
 The first version of the gateway had a p95 of 9,092 ms with one process. The main fixes were to:
 
