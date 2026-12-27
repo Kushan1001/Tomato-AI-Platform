@@ -44,6 +44,10 @@ async function toError(response) {
   return new ApiError(detail || `The server returned an error (HTTP ${status}). Check the backend log for details.`, { status });
 }
 
+// The admin key stays in memory only. In development the Vite server adds it instead.
+let adminKey = "";
+export const setAdminKey = (key) => { adminKey = key; };
+
 async function send(path, { method = "GET", key, headers = {}, body, signal } = {}) {
   let response;
   try {
@@ -51,6 +55,7 @@ async function send(path, { method = "GET", key, headers = {}, body, signal } = 
       method,
       signal,
       headers: {
+        ...(adminKey && path.startsWith("/api/admin/") && { "X-Admin-Key": adminKey }),
         ...(key && { Authorization: `Bearer ${key}` }),
         ...(body !== undefined && { "Content-Type": "application/json" }),
         ...headers,
@@ -68,9 +73,9 @@ async function send(path, { method = "GET", key, headers = {}, body, signal } = 
 export const api = async (path, options) => (await send(path, options)).json();
 export const post = (path, body, options) => api(path, { ...options, method: "POST", body });
 
-/** POST /chat with stream: true. Calls onChunk with each OpenAI-style chunk. */
+/** Chat completions with stream: true. Calls onChunk with each OpenAI-style chunk. */
 export async function streamChat(body, { onChunk, ...options }) {
-  const response = await send("/chat", { ...options, method: "POST", body });
+  const response = await send("/v1/chat/completions", { ...options, method: "POST", body });
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";

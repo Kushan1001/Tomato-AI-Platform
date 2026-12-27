@@ -27,7 +27,7 @@ MODEL_CATALOGUE = [
     ModelOption(
         "gemini",
         "gemini-3.5-flash-lite",
-        1.0,
+        3.0,
         450,
         7.5,
         True,
@@ -99,7 +99,17 @@ def get_fallback_models(selected_model):
     ]
 
 
+def is_provider_fault(error):
+    """True when another provider could still answer.
+
+    A 400 or 422 means the request itself is wrong and would fail everywhere.
+    Bad credentials (401, 403) or a missing model (404) concern one provider.
+    """
+    return getattr(error, "status_code", None) not in (400, 413, 422)
+
+
 def is_retryable_error(error):
+    """True when trying the same provider again may work."""
     status_code = getattr(error, "status_code", None)
 
     if status_code == 429:
@@ -118,3 +128,17 @@ def is_retryable_error(error):
         return True
 
     return False
+
+
+def resolve_model(requested: str, team_id: str, team_policy: str | None):
+    """Known names pick that model. Anything else is routed by policy.
+
+    "cheapest", "fastest" and "best_quality" choose a policy for one request.
+    """
+    provider, _, name = requested.rpartition(":")
+
+    for model in MODEL_CATALOGUE:
+        if model.enabled and model.model == name and provider in ("", model.provider):
+            return model
+
+    return select_model(team_id, requested if requested in ROUTING_POLICIES else team_policy)

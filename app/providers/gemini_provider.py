@@ -1,46 +1,18 @@
-
 from app.core.config import settings
-from app.providers.base import BaseProvider
-from openai import AsyncOpenAI
+from app.providers.openai_compatible import OpenAICompatibleProvider
 
 
-class GeminiProvider(BaseProvider):
+class GeminiProvider(OpenAICompatibleProvider):
+
+    name = "gemini"
 
     def __init__(self):
-        self.client = AsyncOpenAI(
+        super().__init__(
             api_key=settings.GEMINI_API_KEY,
             base_url="https://generativelanguage.googleapis.com/v1beta/openai/"
         )
 
-    async def chat(
-        self,
-        messages,
-        model,
-        stream=False,
-        tools=None,
-        tool_choice=None
-    ):
-
-        request_params = {
-            "model": model,
-            "messages": messages,
-            "stream": stream
-        }
-
-        if tools:
-            request_params["tools"] = tools
-
-        if tool_choice:
-            request_params["tool_choice"] = tool_choice
-
-        # Request token usage in the final streaming chunk
-        if stream:
-            request_params["stream_options"] = {
-                "include_usage": True
-            }
-
-        response = await self.client.chat.completions.create(
-            **request_params
-        )
-
-        return response
+    async def chat(self, messages, model, params=None, **options):
+        # Parameters that Gemini's OpenAI-compatible API does not accept.
+        params = {k: v for k, v in (params or {}).items() if k not in ("seed", "user", "presence_penalty", "frequency_penalty")}
+        return await super().chat(messages, model, params=params, **options)

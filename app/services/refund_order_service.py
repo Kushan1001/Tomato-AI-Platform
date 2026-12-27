@@ -204,7 +204,7 @@ async def run_refund_agent(
     steps: list | None = None,
     system_prompt: str = REFUND_SYSTEM_PROMPT,
 ) -> dict:
-    """Run a bounded tool-calling loop. All model calls go through Tomato /chat.
+    """Run a bounded tool-calling loop. All model calls go through the Tomato gateway.
 
     Each model and tool step is appended to `steps`, so the caller still has
     the trace if the run fails part-way.
@@ -221,7 +221,7 @@ async def run_refund_agent(
         for _ in range(6):
             started = time.perf_counter()
             response = await client.post(
-                f"{gateway_url.rstrip('/')}/chat",
+                f"{gateway_url.rstrip('/')}/v1/chat/completions",
                 headers=headers,
                 json={"model": model, "messages": messages, "tools": REFUND_TOOLS, "tool_choice": "auto", "stream": False},
             )

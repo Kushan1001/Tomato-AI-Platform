@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { api, post } from "../api.js";
+import { api, post, setAdminKey } from "../api.js";
 import { Button, CopyButton, ErrorNote, Field, inr, num, useAction } from "../ui.jsx";
 
 const BLANK = { team_name: "", key_name: "default", rpm_limit: 60, monthly_token_budget: 100000, monthly_budget_inr: 1000 };
@@ -75,7 +75,7 @@ function Policies({ team, options, onSaved }) {
           <Field label="Team name" required maxLength={200} {...set("team_name")} />
           <Field label="Requests per minute" type="number" min={1} step={1} required {...set("rpm_limit")} />
           <Field label="Monthly token budget" type="number" min={1} step={1} required {...set("monthly_token_budget")} />
-          <Field label="Monthly spend limit (₹)" type="number" min={1} step={1} required {...set("monthly_budget_inr")} />
+          <Field label="Monthly spend limit (₹)" type="number" min={0.01} step="any" required {...set("monthly_budget_inr")} />
         </div>
         <Field as="select" label="When the model is Automatic, choose the" {...set("routing_policy")}>
           {options.routing_policies.map((p) => <option key={p} value={p}>{sentence(p)}</option>)}
@@ -90,6 +90,9 @@ function Policies({ team, options, onSaved }) {
               </label>
             ))}
           </div>
+          {form.blocked_categories.filter((c) => !options.blocked_categories.includes(c)).map((c) => (
+            <label key={c} className="toggle"><input type="checkbox" checked onChange={() => update("blocked_categories", form.blocked_categories.filter((x) => x !== c))} /><span>{c}</span></label>
+          ))}
         </fieldset>
         <Button type="submit" busy={busy} disabled={!form.team_name.trim()}>Save changes</Button>
         <p className="notice" role="status">{notice}</p>
@@ -143,6 +146,29 @@ function Keys({ team, onCreated }) {
   );
 }
 
+function AdminSignIn({ onSignedIn }) {
+  const [key, setKey] = useState("");
+  const { busy, error, run } = useAction();
+  const submit = (e) => {
+    e.preventDefault();
+    run("sign-in", async () => {
+      setAdminKey(key.trim());
+      try { await api("/api/admin/policies"); } catch (problem) { setAdminKey(""); throw problem; }
+      onSignedIn();
+    });
+  };
+  return (
+    <section className="connect">
+      <div><h2>Admin sign-in</h2></div>
+      <form onSubmit={submit}>
+        <Field label="Admin key" type="password" autoComplete="off" value={key} onChange={(e) => setKey(e.target.value)} />
+        <Button type="submit" busy={busy} disabled={!key.trim()}>Sign in</Button>
+        <ErrorNote error={error} />
+      </form>
+    </section>
+  );
+}
+
 export default function Teams({ active, connect }) {
   const [teams, setTeams] = useState(null);
   const [options, setOptions] = useState(null);
@@ -154,6 +180,8 @@ export default function Teams({ active, connect }) {
     setTeams(list); setOptions(choices);
   }), [run]);
   useEffect(() => { if (active) load(); }, [active, load]);
+
+  if (error?.status === 401 && !teams) return <AdminSignIn onSignedIn={load} />;
 
   return (
     <div className="workbench reverse">

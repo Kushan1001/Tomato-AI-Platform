@@ -1,7 +1,14 @@
-
 import json
+import re
 
 from jsonschema import validate, ValidationError, SchemaError
+
+
+
+def strip_fences(text: str) -> str:
+    """Models sometimes wrap JSON in a Markdown code block."""
+    match = re.fullmatch(r"\s*```(?:json)?\s*(.*?)\s*```\s*", text or "", re.DOTALL)
+    return match.group(1) if match else text
 
 
 class JSONSchemaService:
@@ -13,7 +20,7 @@ class JSONSchemaService:
     ) -> dict:
 
         try:
-            parsed_response = json.loads(response_text)
+            parsed_response = json.loads(strip_fences(response_text))
 
         except json.JSONDecodeError as error:
             return {

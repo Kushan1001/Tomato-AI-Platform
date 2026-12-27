@@ -10,12 +10,12 @@ One gateway between a company's teams and the AI models they use (OpenAI and Gem
 
 | | Feature | How it works |
 |---|---|---|
-| M1 | Chat gateway | One `/chat` endpoint for both providers, with OpenAI-style replies, streaming, tool calls and an API key per team |
-| M2 | Routing and failover | Picks the cheapest, fastest or best model for each team. If a provider fails, the other one answers. A circuit breaker pauses a provider for 30 seconds after 3 failures |
+| M1 | Chat gateway | One OpenAI-compatible endpoint, `/v1/chat/completions`, for both providers, with streaming, tool calls and an API key per team |
+| M2 | Routing and failover | Picks the cheapest, fastest or best model for each team. A failing provider is retried, then the other one answers. A circuit breaker pauses a provider for 30 seconds after 5 failures in a row |
 | M3 | Limits and budgets | Requests per minute, plus monthly token and rupee budgets. Budget is reserved before each call, so parallel requests cannot overspend it |
-| M4 | Semantic cache | Reuses the answer to a very similar question. Each team has its own cache |
-| M5 | Guardrails | Replaces personal data before a model sees it, blocks 12 topic groups, and checks JSON replies against a schema with one repair attempt |
-| M6 | Prompts and evaluations | Versioned prompts with variables, datasets, and comparisons on accuracy, latency and cost. Making a version active needs no deploy |
+| M4 | Semantic cache | Reuses the answer to a very similar question, but only if the numbers and names in it match. Each team has its own cache |
+| M5 | Guardrails | Replaces phone numbers, emails, Aadhaar, PAN and card numbers before a model sees them, blocks 12 topic groups and your own topics, and checks JSON replies against a schema with one repair attempt |
+| M6 | Prompts and evaluations | Versioned prompts with variables, datasets, and background comparisons on accuracy, latency and cost. Making a version active needs no deploy |
 | M7 | Observability | A trace for every signed-in gateway request, and a dashboard with p50 and p95 latency, error rate, cache hits and spend by team |
 | M8 | Refund agent | Looks up orders, checks the rules and issues refunds with tools. Every step of a run is visible |
 
@@ -41,13 +41,13 @@ flowchart TD
     N --> O[Dashboard]
 ```
 
-Streaming replies and requests with tools skip the cache.
+Streaming replies, tools, JSON-schema requests and messages with personal data skip the cache. [ARCHITECTURE.md](ARCHITECTURE.md) explains the design, the circuit breaker, cache safety and what breaks first at 10x traffic.
 
-**Built with:** FastAPI, SQLAlchemy, PostgreSQL, Redis, Presidio and spaCy, React and Vite.
+**Built with:** FastAPI, SQLAlchemy, PostgreSQL, Redis, React, Vite and Docker.
 
 ## Run it
 
-You need Python 3.14, [uv](https://docs.astral.sh/uv/), Node.js, PostgreSQL and Redis. The privacy scanner needs about 800 MB of memory, and downloads its language model on first use if it is missing.
+You need Python 3.14, [uv](https://docs.astral.sh/uv/), Node.js, PostgreSQL and Redis.
 
 1. Create an empty PostgreSQL database.
 2. Create `.env` in this folder:
@@ -58,6 +58,7 @@ You need Python 3.14, [uv](https://docs.astral.sh/uv/), Node.js, PostgreSQL and 
    OPENAI_API_KEY=...
    GEMINI_API_KEY=...
    TOMATO_ADMIN_KEY=choose-a-long-random-value
+   ENABLE_EVAL_HOOKS=false
    ```
 
 3. Install and set up:
@@ -73,6 +74,7 @@ You need Python 3.14, [uv](https://docs.astral.sh/uv/), Node.js, PostgreSQL and 
    ```bash
    .venv/bin/uvicorn app.main:app --reload
    .venv/bin/python -m app.workers.trace_worker
+   .venv/bin/python -m app.workers.eval_worker
    cd tomato-frontend && npm install && npm run dev
    ```
 
@@ -92,13 +94,36 @@ To serve many users, run several gateway processes instead of `--reload`: `.venv
 ## Use the API
 
 ```bash
-curl http://localhost:8000/chat \
+curl http://localhost:8000/v1/chat/completions \
   -H "Authorization: Bearer YOUR_TEAM_KEY" \
   -H "Content-Type: application/json" \
   -d '{"model": "auto", "messages": [{"role": "user", "content": "What is a refund?"}]}'
 ```
 
+Any OpenAI client also works: set its base URL to `http://localhost:8000/v1`.
+
 `model` is `auto`, `openai:gpt-4o-mini` or `gemini:gemini-3.5-flash-lite`. Add `"stream": true` to stream the reply. All endpoints are listed at `http://localhost:8000/docs`.
+
+To test failover on one request, add the header `X-Tomato-Chaos: fail-provider=openai`. The `X-Tomato-Provider` reply header shows who answered.
+
+## Deploy
+
+The `Dockerfile` builds the console and runs everything in one container: database migrations, sample orders, the gateway and both workers. `railway.json` sets it up for Railway.
+
+1. Create a Railway project from this repository, then add PostgreSQL and Redis to it.
+2. On the app service, set `DATABASE_URL`, `REDIS_URL`, `OPENAI_API_KEY`, `GEMINI_API_KEY` and `TOMATO_ADMIN_KEY`.
+3. Generate a public domain. Managing teams in the console asks for the admin key.
+
+`ENABLE_EVAL_HOOKS=true` turns on two public test endpoints, `POST /api/eval/team` and `GET /api/eval/providers`. Anyone can then create a small-budget team and spend from your provider accounts, so set spending limits there and leave it off otherwise.
+
+## Tests
+
+```bash
+.venv/bin/python -m pytest
+.venv/bin/python -m scripts.contract_test http://localhost:8000
+```
+
+The first runs unit tests for guardrails, caching, routing and the circuit breaker. The second checks a running server from outside: chat, streaming, tools, failover, cache, budgets, evaluations and the refund agent. It needs `ENABLE_EVAL_HOOKS=true` and makes small paid calls.
 
 ## Refund agent tools
 
@@ -126,26 +151,26 @@ An order can be refunded once, after delivery and within 30 days of it. Each run
 Target: 50 concurrent streams with a p95 gateway overhead under 50 ms, not counting the provider's time.
 
 ```bash
-.venv/bin/python -m scripts.load_test.run --streams 50 --requests 10 --workers 8
+.venv/bin/python -m scripts.load_test.run --streams 50 --requests 8 --workers 4
 ```
 
-Results on 27 December 2026, 500 requests per run, none failed:
+Results on 27 December 2026, 400 requests per run, none failed:
 
-| Gateway processes | Overhead p50 | Overhead p95 | Overhead p99 | p95 under 50 ms |
-|---|---|---|---|---|
-| 8 | 29.2 ms | 53.4 ms | 81.2 ms | Narrowly missed |
-| 4 | 30.5 ms | 63.5 ms | 77.5 ms | Missed |
+| Gateway processes | Measured | p50 | p95 | p99 | p95 under 50 ms |
+|---|---|---|---|---|---|
+| 4 | Until the first token | 17.1 ms | 46.9 ms | 126.8 ms | Yes |
+| 4 | Whole request | 17.8 ms | 52.9 ms | 126.7 ms | Narrowly missed |
+| 1 | Until the first token | 76.1 ms | 332.7 ms | 423.5 ms | No |
+| 1 | Whole request | 80.1 ms | 324.4 ms | 424.4 ms | No |
 
 The first version of the gateway had a p95 of 9,092 ms with one process. The main fixes were to:
 
 - return the database connection before waiting for the model
 - keep database and privacy-scan work from blocking the streams
 - check the budget with one query
-- load the language model at startup
+- find personal data with patterns instead of a language model
 
 **How it is measured.** The real gateway runs against a fake model server that streams 40 chunks over about two seconds and reports how long it really took. Overhead is the time the client saw minus that time, so it includes authentication, limits, the privacy scan, budget checks, queueing and local network hops. Each stream sends one unmeasured request first to warm up. The test uses a temporary database and a spare Redis index, removes both afterwards, and calls no paid model.
-
-The largest single cost is the privacy scan, about 8 to 10 ms per new message. Repeated text, such as system prompts, is scanned once.
 
 ## Shadow testing
 
@@ -157,12 +182,11 @@ Under **Teams and keys → Budgets and policies**, choose a candidate model and 
 
 ## Known limits
 
-- The load test target of 50 ms is narrowly missed. See [Load test](#load-test).
+- The load test target of 50 ms is met until the first token and narrowly missed for the whole request. See [Load test](#load-test).
 - Failover works until a reply starts. If a provider fails halfway through a stream, the user sees an error.
 - Each gateway process has its own circuit breaker.
-- Personal data detection is automatic and can miss or over-match some text.
+- Personal data is found by patterns. Names and addresses are not removed, and some long numbers may be hidden by mistake.
 - Model prices and the dollar rate are fixed in `app/services/pricing_service.py`.
-- Creating teams from the web console works only on the computer that runs it. A public deployment needs an admin sign-in.
 
 ## Project structure
 
@@ -171,7 +195,8 @@ Under **Teams and keys → Budgets and policies**, choose a candidate model and 
 | `app/gateway/` | Endpoints, sign-in, routing, failover and circuit breaker |
 | `app/services/` | Budgets, cache, guardrails, prompts, evaluations, refund agent and shadow tests |
 | `app/providers/` | OpenAI and Gemini clients |
-| `app/workers/` | Trace worker |
+| `app/workers/` | Trace and evaluation workers |
 | `migrations/` | Database changes |
-| `scripts/` | Sample orders and load test |
+| `scripts/` | Sample orders, contract test, load test and container start |
+| `tests/` | Unit tests |
 | `tomato-frontend/` | Web console ([README](tomato-frontend/README.md)) |

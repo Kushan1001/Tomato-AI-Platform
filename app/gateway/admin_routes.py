@@ -8,7 +8,9 @@ from pydantic import BaseModel, Field
 from sqlalchemy import and_, case, func
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.core.database import get_db
+from app.gateway.auth import verify_api_key
 from app.models.team import Team
 from app.models.api_key import APIKey
 from app.models.trace import Trace
@@ -37,7 +39,7 @@ class UpdateTeamRequest(BaseModel):
     team_name: str = Field(default=None, min_length=1, max_length=200)
     rpm_limit: int = Field(default=None, gt=0, le=1_000_000)
     monthly_token_budget: int = Field(default=None, gt=0, le=2_000_000_000)
-    monthly_budget_inr: int = Field(default=None, gt=0, le=2_000_000_000)
+    monthly_budget_inr: float = Field(default=None, gt=0, le=2_000_000_000)
     routing_policy: Literal["cheapest", "fastest", "best_quality"] = None
     blocked_categories: list[str] = None
     shadow_model: str | None = None
@@ -51,7 +53,7 @@ def team_dict(db: Session, team: Team) -> dict:
         "team_name": team.team_name,
         "rpm_limit": team.rpm_limit,
         "monthly_token_budget": team.monthly_token_budget,
-        "monthly_budget_inr": team.monthly_budget_inr,
+        "monthly_budget_inr": float(team.monthly_budget_inr),
         "used_tokens": usage["total_tokens"],
         "used_inr": float(usage["total_cost_inr"]),
         "routing_policy": get_routing_policy(team.team_id, team.routing_policy),
@@ -159,9 +161,9 @@ def update_team(
 
     changes = request.model_dump(exclude_unset=True)
 
-    unknown = set(changes.get("blocked_categories") or []) - set(MASTER_BLOCKED_TOPICS)
-    if unknown:
-        raise HTTPException(status_code=400, detail=f"Unknown topics: {', '.join(sorted(unknown))}")
+    # Built-in categories or the team's own words.
+    if any(not 3 <= len(topic.strip()) <= 100 for topic in changes.get("blocked_categories") or []):
+        raise HTTPException(status_code=400, detail="Each blocked topic needs 3 to 100 characters")
 
     if changes.get("shadow_model") and find_model(changes["shadow_model"]) is None:
         raise HTTPException(status_code=400, detail="Unknown shadow model")
@@ -173,11 +175,22 @@ def update_team(
     return team_dict(db, team)
 
 
+def verify_spend_viewer(
+    x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
+    authorization: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+):
+    """Admins, or any signed-in team on a demo deployment."""
+    if settings.ENABLE_EVAL_HOOKS and authorization and not x_admin_key:
+        return verify_api_key(authorization, db)
+    return verify_admin_key(x_admin_key)
+
+
 @router.get("/api/admin/spend-by-team")
 def spend_by_team(
     hours: int = Query(default=24, ge=1, le=720),
     db: Session = Depends(get_db),
-    _: bool = Depends(verify_admin_key),
+    _=Depends(verify_spend_viewer),
 ):
     """Every team's gateway usage in the period, highest spend first."""
 

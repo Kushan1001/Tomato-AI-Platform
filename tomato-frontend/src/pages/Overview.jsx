@@ -97,7 +97,7 @@ export default function Overview({ active, session }) {
   const load = useCallback(() => run("load", async () => {
     const { key } = session;
     // Spend across teams needs admin access, so its failure must not hide the team's own metrics.
-    const byTeam = api(`/api/admin/spend-by-team?hours=${hours}`).then((r) => ({ teams: r.teams }), (e) => ({ error: e }));
+    const byTeam = api(`/api/admin/spend-by-team?hours=${hours}`, { key }).then((r) => ({ teams: r.teams }), (e) => ({ error: e }));
     const [metrics, recent, spend] = await Promise.all([
       Promise.all(PERIODS.map((p) => api(`/api/dashboard/metrics?hours=${p.hours}`, { key }))),
       api(`/api/dashboard/traces?hours=${hours}`, { key }),

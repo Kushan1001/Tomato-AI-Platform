@@ -169,7 +169,14 @@ export default function Evaluations({ active, session, library, reload }) {
     const results = single
       ? [await post("/api/evals/run", { prompt_version_id: versionIds[0], dataset_id: datasetId, model: models[0] }, { key: session.key })]
       : (await post("/api/evals/compare", { prompt_version_ids: versionIds, dataset_id: datasetId, models }, { key: session.key })).results;
-    setRows(results);
+    // The runs are queued. Follow them until the worker has finished.
+    let current = results.map((r) => ({ ...r }));
+    setRows(current);
+    while (current.some((r) => ["pending", "running"].includes(r.status))) {
+      await new Promise((done) => setTimeout(done, 1500));
+      current = await Promise.all(current.map((r) => (["pending", "running"].includes(r.status) ? api(`/api/evals/runs/${r.run_id}`, { key: session.key }) : r)));
+      setRows(current);
+    }
     reload();
   });
   const openRun = (id) => run("open", async () => {
@@ -196,7 +203,7 @@ export default function Evaluations({ active, session, library, reload }) {
       <div className="runbar">
         <div>
           <Button busy={busy === "run"} disabled={busy || !datasetId || datasetEmpty || !(single || compare)} onClick={start}>{compare ? `Compare ${total} combinations` : "Run evaluation"}</Button>
-          <p>{busy === "run" ? "Running every case. Keep this page open; large datasets take a while."
+          <p>{busy === "run" ? "Running in the background. You can leave this page and open the run later under past runs."
             : !datasetId ? "Choose a dataset to continue."
             : datasetEmpty ? "Add at least one case to this dataset first."
             : single || compare ? "This calls paid models for every case, plus one judge call each."

@@ -66,7 +66,7 @@ function Connect({ connect }) {
       </div>
       <form onSubmit={submit}>
         <Field label="Team API key" type="password" autoComplete="off" placeholder="tomato_…" value={key} onChange={(e) => setKey(e.target.value)} />
-        <Button type="submit" busy={busy} disabled={!key.trim()}>Connect</Button>
+        <Button type="submit" busy={busy === "connect"} disabled={busy || !key.trim()}>Connect</Button>
         <ErrorNote error={error} />
       </form>
     </section>

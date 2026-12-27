@@ -2,6 +2,7 @@ import json
 import hashlib
 import time
 import uuid
+from functools import partial
 from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
 
@@ -11,6 +12,7 @@ from fastapi import (
     Depends,
     Header,
     Query,
+    Request,
     Response
 )
 from fastapi.concurrency import run_in_threadpool
@@ -30,16 +32,9 @@ from app.gateway.ownership import (
     require_eval_inputs
 )
 
-from app.gateway.router import (
-    select_model,
-    MODEL_CATALOGUE,
-    get_fallback_models
-)
+from app.gateway.router import is_provider_fault, resolve_model
 
-from app.gateway.execution import (
-    execute_with_fallback,
-    providers
-)
+from app.gateway.execution import call_provider, execute_with_fallback
 
 from app.models.team import Team
 from app.models.trace import Trace
@@ -73,7 +68,7 @@ from app.services.trace_service import publish_trace
 # M5 services
 from app.services.pii_service import pii_service
 from app.services.guardrail_service import guardrail_service
-from app.services.json_schema_service import json_schema_service
+from app.services.json_schema_service import json_schema_service, strip_fences
 
 # M6 schemas
 from app.gateway.prompt_schemas import (
@@ -95,17 +90,12 @@ from app.services.eval_dataset_service import (
     eval_dataset_service
 )
 
-from app.services.evaluation_service import (
-    evaluation_service
-)
+from app.services.evaluation_service import EVAL_QUEUE, evaluation_service
 
 from app.services.evaluation_result_service import (
     evaluation_result_service
 )
 
-from app.services.evaluation_comparison_service import (
-    evaluation_comparison_service
-)
 
 # M8 - Refund agent
 from app.gateway.refund_schemas import RefundChatRequest, RefundSettingsUpdate
@@ -116,6 +106,9 @@ import os
 
 
 router = APIRouter()
+
+# Reserved for the reply when the caller sets no max_tokens. The real count replaces it.
+DEFAULT_OUTPUT_TOKENS = 256
 
 
 async def send_trace_safely(trace_data: dict):
@@ -142,13 +135,14 @@ def build_trace_data(
     cache_hit,
     fallback_used,
     status_code,
-    error_type=None
+    error_type=None,
+    route="/v1/chat/completions"
 ):
     """Build a trace event without including prompts or customer content."""
 
     return {
         "request_id": request_id,
-        "route": "/chat",
+        "route": route,
         "requested_model": requested_model[:100],
         "team_id": team_id,
         "api_key_id": api_key_id,
@@ -172,29 +166,13 @@ async def record_cache_metric(team_id: str, metric: str):
     await async_redis_client.incr(key)
 
 
-def create_cache_namespace(
-    provider: str,
-    model: str,
-    messages: list
-):
+def create_cache_namespace(provider: str, model: str, messages: list, params: dict):
+    """Everything except the last question must match exactly to share an answer."""
 
-    system_messages = [
-        message for message in messages
-        if message.get("role") == "system"
-    ]
+    context = json.dumps([messages[:-1], params], sort_keys=True, ensure_ascii=False)
+    digest = hashlib.sha256(context.encode("utf-8")).hexdigest()[:24]
 
-    system_text = json.dumps(
-        system_messages,
-        sort_keys=True,
-        ensure_ascii=False
-    )
-
-    system_hash = hashlib.sha256(
-        system_text.encode("utf-8")
-    ).hexdigest()[:16]
-
-    return f"{provider}:{model}:{system_hash}"
-
+    return f"{provider}:{model}:{digest}"
 
 
 def prepare_request(db, team_id, api_key_id, request):
@@ -263,9 +241,11 @@ def prepare_request(db, team_id, api_key_id, request):
         )
 
 
+    original = messages
     messages = pii_service.redact_messages(messages)
 
     settings = SimpleNamespace(
+        had_personal_data=messages != original,
         routing_policy=team.routing_policy,
         shadow_model=team.shadow_model,
         shadow_percent=team.shadow_percent
@@ -292,9 +272,11 @@ def reserve_request_budget(db, team_id, tokens, cost):
     return reservation_id, error
 
 
-@router.post("/chat")
+@router.post("/v1/chat/completions")
+@router.post("/chat", include_in_schema=False)
 async def chat_completions(
     request: ChatRequest,
+    http_request: Request,
     http_response: Response,
     auth_context: dict = Depends(verify_api_key),
     db: Session = Depends(get_db),
@@ -309,6 +291,8 @@ async def chat_completions(
     trace_headers = {"X-Request-ID": request_id}
     http_response.headers.update(trace_headers)
     request_start = time.perf_counter()
+    trace_data = partial(build_trace_data, route=http_request.url.path)
+    params = request.provider_params()
 
     team_id = None
     api_key_id = None
@@ -349,7 +333,7 @@ async def chat_completions(
 
         response_schema = None
 
-        if request.response_format:
+        if request.response_format and request.response_format.get("type") != "text":
 
             if request.stream:
                 raise HTTPException(
@@ -357,7 +341,7 @@ async def chat_completions(
                     detail="JSON-schema responses do not support streaming"
                 )
 
-            if request.response_format.get("type") != "json_schema":
+            if request.response_format.get("type") not in ("json_schema", "json_object"):
                 raise HTTPException(
                     status_code=400,
                     detail="Unsupported response format"
@@ -368,6 +352,9 @@ async def chat_completions(
             )
 
             response_schema = json_schema_config.get("schema")
+
+            if request.response_format["type"] == "json_object":
+                response_schema = {"type": "object"}
 
             if not isinstance(response_schema, dict):
                 raise HTTPException(
@@ -394,59 +381,18 @@ async def chat_completions(
             )
 
 
-        if request.model == "auto":
-
-            selected_model = select_model(team_id, team.routing_policy)
-
-        elif request.model.startswith("openai:"):
-
-            model_name = request.model.split(":", 1)[1]
-
-            selected_model = next(
-                (
-                    model for model in MODEL_CATALOGUE
-                    if model.provider == "openai"
-                    and model.model == model_name
-                    and model.enabled
-                ),
-                None
-            )
-
-        elif request.model.startswith("gemini:"):
-
-            model_name = request.model.split(":", 1)[1]
-
-            selected_model = next(
-                (
-                    model for model in MODEL_CATALOGUE
-                    if model.provider == "gemini"
-                    and model.model == model_name
-                    and model.enabled
-                ),
-                None
-            )
-
-        else:
-
-            raise HTTPException(
-                status_code=400,
-                detail="Unknown model"
-            )
-
-        if selected_model is None:
-
-            raise HTTPException(
-                status_code=400,
-                detail="Requested model is unavailable"
-            )
-
+        selected_model = resolve_model(request.model, team_id, team.routing_policy)
 
         cache_embedding = None
         cache_namespace = None
 
+        # Text that held personal data is never cached: two customers' questions
+        # look the same once their phone numbers are removed.
         cache_allowed = (
-            is_cacheable(request)
+            not request.stream
             and response_schema is None
+            and not team.had_personal_data
+            and is_cacheable(messages, tools)
         )
 
         if cache_allowed:
@@ -456,14 +402,11 @@ async def chat_completions(
                 cache_namespace = create_cache_namespace(
                     provider=selected_model.provider,
                     model=selected_model.model,
-                    messages=messages
+                    messages=messages,
+                    params=params
                 )
 
-                cache_text = json.dumps(
-                    messages,
-                    sort_keys=True,
-                    ensure_ascii=False
-                )
+                cache_text = messages[-1]["content"]
 
                 cache_embedding = (
                     await embedding_service.create_embedding(
@@ -474,7 +417,8 @@ async def chat_completions(
                 cached_response = await semantic_cache.get(
                     team_id=team_id,
                     cache_namespace=cache_namespace,
-                    embedding=cache_embedding
+                    embedding=cache_embedding,
+                    question=cache_text
                 )
 
                 if cached_response is not None:
@@ -487,7 +431,7 @@ async def chat_completions(
                     cache_hit = True
 
                     await send_trace_safely(
-                        build_trace_data(
+                        trace_data(
                             request_id=request_id,
                             requested_model=request.model,
                             team_id=team_id,
@@ -504,6 +448,11 @@ async def chat_completions(
                             status_code=200
                         )
                     )
+
+                    http_response.headers.update({
+                        "X-Tomato-Cache": "HIT",
+                        "X-Tomato-Provider": selected_model.provider
+                    })
 
                     return cached_response
 
@@ -530,30 +479,19 @@ async def chat_completions(
             model=selected_model.model
         )
 
-        estimated_output_tokens = 1000
+        estimated_output_tokens = (
+            request.max_completion_tokens or request.max_tokens or DEFAULT_OUTPUT_TOKENS
+        )
 
         estimated_total_tokens = (
             estimated_input_tokens + estimated_output_tokens
         )
 
-        fallback_models = get_fallback_models(selected_model)
-
-        possible_models = [
-            selected_model,
-            *fallback_models
-        ]
-
-        estimated_costs = [
-            calculate_cost(
-                model=model.model,
-                input_tokens=estimated_input_tokens,
-                output_tokens=estimated_output_tokens
-            )
-            for model in possible_models
-        ]
-
-        estimated_cost = max(estimated_costs)
-
+        estimated_cost = calculate_cost(
+            model=selected_model.model,
+            input_tokens=estimated_input_tokens,
+            output_tokens=estimated_output_tokens
+        )
 
         reservation_id, budget_error = await run_in_threadpool(
             reserve_request_budget,
@@ -598,7 +536,8 @@ async def chat_completions(
             stream=request.stream,
             tools=tools,
             tool_choice=request.tool_choice,
-            failed_provider=failed_provider
+            failed_provider=failed_provider,
+            params=params
         )
 
         provider_succeeded = True
@@ -609,6 +548,13 @@ async def chat_completions(
         fallback_used = (
             actual_provider != selected_model.provider
         )
+
+        trace_headers.update({
+            "X-Tomato-Provider": actual_provider,
+            "X-Tomato-Fallback": str(fallback_used).lower(),
+            "X-Tomato-Cache": "MISS"
+        })
+        http_response.headers.update(trace_headers)
 
         # Capture initial provider usage
 
@@ -717,12 +663,12 @@ async def chat_completions(
                         flush=True
                     )
 
-                    repair_response = await providers[
-                        actual_provider
-                    ].chat(
+                    repair_response = await call_provider(
+                        actual_provider,
+                        actual_model,
                         messages=repair_messages,
-                        model=actual_model,
-                        stream=False
+                        stream=False,
+                        params=params
                     )
 
                 except Exception as repair_error:
@@ -836,7 +782,7 @@ async def chat_completions(
                     start_shadow("".join(answer_parts), provider_end)
 
                     await send_trace_safely(
-                        build_trace_data(
+                        trace_data(
                             request_id=request_id,
                             requested_model=request.model,
                             team_id=team_id,
@@ -859,7 +805,7 @@ async def chat_completions(
                     db.rollback()
 
                     await send_trace_safely(
-                        build_trace_data(
+                        trace_data(
                             request_id=request_id,
                             requested_model=request.model,
                             team_id=team_id,
@@ -904,7 +850,11 @@ async def chat_completions(
         if usage["available"]:
             await run_in_threadpool(save_usage_and_settle, usage)
 
-        response_data = response.model_dump()
+        response_data = response.model_dump(exclude_unset=True)
+
+        if response_schema is not None:
+            message = response_data["choices"][0]["message"]
+            message["content"] = strip_fences(message["content"])
 
         start_shadow(response.choices[0].message.content, provider_end)
 
@@ -921,13 +871,15 @@ async def chat_completions(
                 actual_namespace = create_cache_namespace(
                     provider=actual_provider,
                     model=actual_model,
-                    messages=messages
+                    messages=messages,
+                    params=params
                 )
 
                 await semantic_cache.set(
                     team_id=team_id,
                     cache_namespace=actual_namespace,
                     embedding=cache_embedding,
+                    question=messages[-1]["content"],
                     response=response_data
                 )
 
@@ -940,7 +892,7 @@ async def chat_completions(
                 )
 
         await send_trace_safely(
-            build_trace_data(
+            trace_data(
                 request_id=request_id,
                 requested_model=request.model,
                 team_id=team_id,
@@ -966,7 +918,7 @@ async def chat_completions(
 
         if team_id is not None:
             await send_trace_safely(
-                build_trace_data(
+                trace_data(
                     request_id=request_id,
                     requested_model=request.model,
                     team_id=team_id,
@@ -996,15 +948,19 @@ async def chat_completions(
 
     except Exception as error:
 
+        # The provider rejected the request itself: tell the caller why.
+        bad_request = not is_provider_fault(error)
+        status_code = 400 if bad_request else 503
+
         print(
             "GATEWAY ERROR:",
-            repr(error),
+            type(error).__name__,
             flush=True
         )
 
         if team_id is not None:
             await send_trace_safely(
-                build_trace_data(
+                trace_data(
                     request_id=request_id,
                     requested_model=request.model,
                     team_id=team_id,
@@ -1018,7 +974,7 @@ async def chat_completions(
                     request_start=request_start,
                     cache_hit=cache_hit,
                     fallback_used=fallback_used,
-                    status_code=502,
+                    status_code=status_code,
                     error_type=type(error).__name__
                 )
             )
@@ -1032,10 +988,23 @@ async def chat_completions(
                 reservation_id=reservation_id
             )
 
+        if bad_request:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error": "provider_rejected_request",
+                    "message": pii_service.redact_text(str(getattr(error, "message", error)))[:500]
+                },
+                headers=trace_headers
+            )
+
         raise HTTPException(
-            status_code=502,
-            detail="Gateway provider execution failed",
-            headers=trace_headers
+            status_code=503,
+            detail={
+                "error": "providers_unavailable",
+                "message": "No AI provider could answer. Try again shortly."
+            },
+            headers={**trace_headers, "Retry-After": "5"}
         )
 
 @router.post("/api/prompts")
@@ -1405,68 +1374,48 @@ def add_eval_cases(
         )
 
 
-@router.post("/api/evals/run")
+async def queue_evaluations(db, team_id, version_ids, dataset_id, models):
+
+    require_eval_inputs(db, team_id, version_ids, dataset_id)
+
+    if len(set(version_ids)) != len(version_ids) or len(set(models)) != len(models):
+        raise HTTPException(status_code=400, detail="Duplicate versions or models")
+
+    try:
+        runs = [
+            evaluation_service.create_run(db, version_id, dataset_id, model)
+            for version_id in version_ids
+            for model in models
+        ]
+        db.commit()
+    except ValueError as error:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(error))
+
+    await async_redis_client.lpush(EVAL_QUEUE, *[run.id for run in runs])
+
+    return [
+        {
+            "run_id": run.id,
+            "prompt_version_id": run.prompt_version_id,
+            "model": run.model,
+            "status": run.status
+        }
+        for run in runs
+    ]
+
+
+@router.post("/api/evals/run", status_code=202)
 async def run_evaluation(
     request: EvalRunCreate,
     auth_context: dict = Depends(verify_api_key),
     db: Session = Depends(get_db)
 ):
+    """Queue one run. The evaluation worker does the work."""
 
-    require_eval_inputs(
-        db, auth_context["team_id"], [request.prompt_version_id], request.dataset_id
-    )
-
-    try:
-
-        eval_run = await evaluation_service.run_evaluation(
-            db=db,
-            prompt_version_id=request.prompt_version_id,
-            dataset_id=request.dataset_id,
-            model=request.model
-        )
-
-        return {
-            "message": "Evaluation completed",
-            "run_id": eval_run.id,
-            "prompt_version_id": eval_run.prompt_version_id,
-            "model": eval_run.model,
-
-            # Exact-match accuracy
-            "accuracy": (
-                float(eval_run.accuracy)
-                if eval_run.accuracy is not None else None
-            ),
-
-            # Business decision accuracy
-            "decision_accuracy": (
-                float(eval_run.decision_accuracy)
-                if eval_run.decision_accuracy is not None else None
-            ),
-
-            # Semantic accuracy
-            "semantic_accuracy": (
-                float(eval_run.semantic_accuracy)
-                if eval_run.semantic_accuracy is not None else None
-            ),
-
-            "average_latency_ms": (
-                float(eval_run.average_latency_ms)
-                if eval_run.average_latency_ms is not None else None
-            ),
-
-            "total_cost_inr": float(
-                eval_run.total_cost_inr or 0
-            ),
-
-            "status": eval_run.status
-        }
-
-    except ValueError as error:
-
-        raise HTTPException(
-            status_code=400,
-            detail=str(error)
-        )
+    return (await queue_evaluations(
+        db, auth_context["team_id"], [request.prompt_version_id], request.dataset_id, [request.model]
+    ))[0]
 
 
 @router.get("/api/evals/runs")
@@ -1525,41 +1474,25 @@ def get_evaluation_results(
         )
 
 
-@router.post("/api/evals/compare")
+@router.post("/api/evals/compare", status_code=202)
 async def compare_prompt_versions(
     request: EvalComparisonRequest,
     auth_context: dict = Depends(verify_api_key),
     db: Session = Depends(get_db)
 ):
+    """Queue one run for every combination of version and model."""
 
-    require_eval_inputs(
-        db, auth_context["team_id"], request.prompt_version_ids, request.dataset_id
-    )
-
-    try:
-
-        results = (
-            await evaluation_comparison_service.compare_prompt_versions(
-                db=db,
-                prompt_version_ids=request.prompt_version_ids,
-                dataset_id=request.dataset_id,
-                models=request.models
-            )
-        )
-
-        return {
-            "message": "Prompt comparison completed",
-            "total_runs": len(results),
-            "results": results
-        }
-
-    except ValueError as error:
-
+    if len(request.prompt_version_ids) * len(request.models) < 2:
         raise HTTPException(
             status_code=400,
-            detail=str(error)
+            detail="Choose at least two versions or two models to compare"
         )
 
+    results = await queue_evaluations(
+        db, auth_context["team_id"], request.prompt_version_ids, request.dataset_id, request.models
+    )
+
+    return {"message": "Comparison queued", "total_runs": len(results), "results": results}
 
 
 @router.get("/api/dashboard/metrics")

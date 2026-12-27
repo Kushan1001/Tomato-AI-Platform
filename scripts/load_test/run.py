@@ -67,7 +67,7 @@ async def one_request(client, key):
             {"role": "user", "content": f"{random.choice(QUESTIONS)} Ticket {random.randrange(10**9)}."},
         ],
     }
-    async with client.stream("POST", f"{GATEWAY}/chat", json=body, headers={"Authorization": f"Bearer {key}"}) as response:
+    async with client.stream("POST", f"{GATEWAY}/v1/chat/completions", json=body, headers={"Authorization": f"Bearer {key}"}) as response:
         if response.status_code != 200:
             return {"error": f"HTTP {response.status_code}: {(await response.aread())[:200]!r}"}
         async for line in response.aiter_lines():

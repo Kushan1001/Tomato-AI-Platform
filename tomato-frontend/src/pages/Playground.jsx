@@ -61,7 +61,7 @@ export default function Playground({ session }) {
             },
           });
         } else {
-          const data = await post("/chat", body, options);
+          const data = await post("/v1/chat/completions", body, options);
           reply.content = data.choices?.[0]?.message?.content || "";
           reply.model = data.model;
           reply.usage = data.usage;

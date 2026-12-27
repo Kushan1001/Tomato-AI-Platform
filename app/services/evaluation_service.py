@@ -12,7 +12,7 @@ from app.models.eval_run import EvalRun
 from app.models.eval_result import EvalResult
 
 from app.gateway.router import MODEL_CATALOGUE
-from app.gateway.execution import providers
+from app.gateway.execution import call_provider
 
 from app.services.prompt_registry_service import prompt_registry_service
 from app.services.usage_service import extract_usage
@@ -20,6 +20,8 @@ from app.services.pricing_service import calculate_cost
 
 
 JUDGE_MODEL = "gpt-4o-mini"
+
+EVAL_QUEUE = "tomato:eval_queue"
 
 ALLOWED_DECISIONS = {"refund", "review", "reject"}
 
@@ -238,7 +240,9 @@ Generated answer:
 {json.dumps(generated_output, ensure_ascii=False)}
 """
 
-        response = await providers["openai"].chat(
+        response = await call_provider(
+            "openai",
+            JUDGE_MODEL,
             messages=[
                 {
                     "role": "system",
@@ -252,7 +256,6 @@ Generated answer:
                     "content": judge_prompt
                 }
             ],
-            model=JUDGE_MODEL,
             stream=False
         )
 
@@ -320,7 +323,7 @@ Generated answer:
     # 7. Run evaluation
     # ---------------------------------------------------------
 
-    async def run_evaluation(
+    def create_run(
         self,
         db: Session,
         prompt_version_id: int,
@@ -373,21 +376,45 @@ Generated answer:
                 f"Model not available: {model}"
             )
 
-        provider = providers[selected_model.provider]
-
-        # Create evaluation run.
-        eval_run = EvalRun(
+        run = EvalRun(
             prompt_version_id=prompt_version_id,
             dataset_id=dataset_id,
             model=model,
-            status="running",
-            total_cases=len(cases),
-            started_at=datetime.now(timezone.utc)
+            status="pending",
+            total_cases=len(cases)
         )
+        db.add(run)
+        db.flush()
 
-        db.add(eval_run)
+        return run
+
+    async def execute_run(self, db: Session, run_id: int):
+        """Do the work for a queued run. Called by the evaluation worker."""
+
+        eval_run = db.query(EvalRun).filter(EvalRun.id == run_id).first()
+
+        if eval_run is None or eval_run.status not in ("pending", "running"):
+            return
+
+        # A worker that stopped half-way left results behind. Start again.
+        db.query(EvalResult).filter(EvalResult.eval_run_id == run_id).delete()
+        eval_run.status = "running"
+        eval_run.started_at = datetime.now(timezone.utc)
         db.commit()
-        db.refresh(eval_run)
+
+        model = eval_run.model
+        provider_name = next(m.provider for m in MODEL_CATALOGUE if m.model == model)
+        prompt_version = (
+            db.query(PromptVersion)
+            .filter(PromptVersion.id == eval_run.prompt_version_id)
+            .one()
+        )
+        cases = (
+            db.query(EvalCase)
+            .filter(EvalCase.dataset_id == eval_run.dataset_id)
+            .order_by(EvalCase.id)
+            .all()
+        )
 
         correct_cases = 0
         correct_decisions = 0
@@ -430,7 +457,9 @@ Generated answer:
                     )
 
                     # Generate answer.
-                    response = await provider.chat(
+                    response = await call_provider(
+                        provider_name,
+                        model,
                         messages=[
                             {
                                 "role": "system",
@@ -445,7 +474,6 @@ Generated answer:
                                 )
                             }
                         ],
-                        model=model,
                         stream=False
                     )
 

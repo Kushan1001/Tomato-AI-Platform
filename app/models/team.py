@@ -1,5 +1,5 @@
 
-from sqlalchemy import Column, Integer, String, DateTime, JSON
+from sqlalchemy import Column, Integer, Numeric, String, DateTime
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.sql import func
 
@@ -23,7 +23,7 @@ class Team(Base):
     )
 
     monthly_budget_inr = Column(
-        Integer,
+        Numeric(14, 4),
         nullable=False,
         default=10000
     )

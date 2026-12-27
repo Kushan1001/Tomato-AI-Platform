@@ -1,5 +1,6 @@
 
 import os
+import re
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -14,8 +15,16 @@ class Settings:
         "Tomato AI Gateway"
     )
 
-    DATABASE_URL = os.getenv("DATABASE_URL")
+    # Hosting services give postgres:// or postgresql://. Name our driver.
+    DATABASE_URL = re.sub(
+        r"^postgres(ql)?://", "postgresql+psycopg://", os.getenv("DATABASE_URL", "")
+    )
     REDIS_URL = os.getenv("REDIS_URL")
+
+    # Test hooks and the demo team button. Leave off unless they are needed.
+    ENABLE_EVAL_HOOKS = os.getenv(
+        "ENABLE_EVAL_HOOKS", "False"
+    ).lower() in ("true", "1", "yes")
 
     # M4: Semantic Cache Configuration
     CACHE_ENABLED = os.getenv(

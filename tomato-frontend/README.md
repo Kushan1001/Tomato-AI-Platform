@@ -4,11 +4,12 @@ A React console for the Tomato gateway: metrics, chat playground, prompt version
 
 ## Run it
 
-From `Tomato-AI-Platform/`, start the backend and the trace worker (the worker fills the Overview metrics):
+From `Tomato-AI-Platform/`, start the backend, the trace worker (fills the Overview metrics) and the evaluation worker:
 
 ```bash
 .venv/bin/uvicorn app.main:app --reload
 .venv/bin/python -m app.workers.trace_worker
+.venv/bin/python -m app.workers.eval_worker
 ```
 
 Then from `tomato-frontend/`:
@@ -18,7 +19,7 @@ npm install
 npm run dev
 ```
 
-Open `http://localhost:5173`. The dev server forwards `/api`, `/chat` and `/health` to `http://127.0.0.1:8000`, so the backend needs no CORS setup. To use another address, copy `.env.example` to `.env` and set `VITE_PROXY_TARGET`.
+Open `http://localhost:5173`. The dev server forwards `/api`, `/v1` and `/health` to `http://127.0.0.1:8000`, so the backend needs no CORS setup. To use another address, copy `.env.example` to `.env` and set `VITE_PROXY_TARGET`.
 
 ## First use
 
@@ -36,7 +37,7 @@ For the refund agent's sample orders, run `.venv/bin/python -m scripts.seed_refu
 
 ## Good to know
 
-- The dev server reads `TOMATO_ADMIN_KEY` from `../.env` and adds it to admin requests from this app on this computer. Restart it after changing the key. A production build needs its own admin sign-in.
+- The dev server reads `TOMATO_ADMIN_KEY` from `../.env` and adds it to admin requests from this app on this computer. Restart it after changing the key. A production build asks for the admin key on **Teams and keys** instead.
 - The team API key stays in memory only. Reloading the page clears it.
 - Every page except **Teams and keys** needs a team API key. Each team sees only its own prompts, datasets and evaluation runs.
 - Prompt templates use Python format syntax: `{name}` is a variable, `{{` and `}}` are literal braces.

@@ -5,6 +5,7 @@ import uuid
 
 from app.core.config import settings
 from app.core.redis import async_redis_client
+from app.services.cache_policy import same_facts
 
 
 class SemanticCache:
@@ -40,18 +41,19 @@ class SemanticCache:
         self,
         team_id: str,
         cache_namespace: str,
-        embedding: list[float]
+        embedding: list[float],
+        question: str
     ):
+        """Return the closest stored answer, if it is close enough and safe."""
 
         if not settings.CACHE_ENABLED:
             return None
 
-        prefix = (
-            f"semantic_cache:{team_id}:{cache_namespace}:"
-        )
+        best_response, best_similarity = None, self.threshold
 
         async for key in self.redis.scan_iter(
-            match=f"{prefix}*"
+            match=f"semantic_cache:{team_id}:{cache_namespace}:*",
+            count=500
         ):
 
             cached_data = await self.redis.get(key)
@@ -60,42 +62,23 @@ class SemanticCache:
                 continue
 
             try:
+                item = json.loads(cached_data)
+                similarity = self.cosine_similarity(embedding, item["embedding"])
 
-                cached_item = json.loads(cached_data)
+                if similarity >= best_similarity and same_facts(question, item["question"]):
+                    best_response, best_similarity = item["response"], similarity
 
-                cached_embedding = cached_item["embedding"]
-                cached_response = cached_item["response"]
-
-                similarity = self.cosine_similarity(
-                    embedding,
-                    cached_embedding
-                )
-
-                if similarity >= self.threshold:
-
-                    print(
-                        f"CACHE HIT | Similarity: {similarity:.4f} "
-                        f"| Threshold: {self.threshold}",
-                        flush=True
-                    )
-
-                    return cached_response
-
-            except (
-                KeyError,
-                ValueError,
-                TypeError,
-                json.JSONDecodeError
-            ):
+            except (KeyError, ValueError, TypeError):
                 continue
 
-        return None
+        return best_response
 
     async def set(
         self,
         team_id: str,
         cache_namespace: str,
         embedding: list[float],
+        question: str,
         response: dict
     ):
 
@@ -110,6 +93,7 @@ class SemanticCache:
 
         cache_data = {
             "embedding": embedding,
+            "question": question,
             "response": response
         }
 

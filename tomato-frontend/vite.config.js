@@ -27,7 +27,7 @@ export default defineConfig(({ mode }) => {
       });
     },
   };
-  const proxy = { "/api": forward, "/chat": forward, "/health": forward };
+  const proxy = { "/api": forward, "/v1": forward, "/health": forward };
 
   return { plugins: [react()], server: { proxy }, preview: { proxy } };
 });

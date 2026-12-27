@@ -8,12 +8,9 @@ from app.models.trace import Trace
 from app.services.pii_service import pii_service
 from app.services.refund_order_service import check_refund_eligibility
 
-# Dates are left readable; they are order facts, not customer identity.
-PII_ENTITIES = ["PERSON", "EMAIL_ADDRESS", "PHONE_NUMBER", "CREDIT_CARD", "IN_PASSPORT", "IN_IFSC"]
-
 
 def _redact(text):
-    return pii_service.redact_text(text, entities=PII_ENTITIES) if text else text
+    return pii_service.redact_text(text)
 
 
 def _safe_step(step: dict) -> dict:

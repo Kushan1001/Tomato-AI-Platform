@@ -1,40 +1,43 @@
 import time
 
-class CircuitBreaker:
 
-    def __init__(self, failure_threshold = 3, recovery_time = 30):
+class CircuitBreaker:
+    """Stops calls to a provider that keeps failing.
+
+    CLOSED     normal, every request is allowed
+    OPEN       after `failure_threshold` failures in a row, nothing is sent
+    HALF_OPEN  after `recovery_time` seconds, one trial request is sent:
+               success closes the circuit, failure opens it again
+    """
+
+    def __init__(self, failure_threshold=5, recovery_time=30):
         self.failure_threshold = failure_threshold
-        self.recovery_time= recovery_time
+        self.recovery_time = recovery_time
         self.failure_count = 0
-        self.state = 'CLOSED' #everytime is working do need to open the circuit
+        self.state = "CLOSED"
         self.opened_at = None
 
-# The True and False values tell Tomato whether it is allowed to send a request to the provider or not.
     def allow_request(self):
-        if self.state == 'CLOSED': # cicuit is closed   
-            return True 
+        if self.state == "CLOSED":
+            return True
 
-        elif self.state == 'OPEN':
-            if time.time() - self.opened_at >= self.recovery_time:
-                self.state = 'HALF_OPEN'    # testing the request when ciccuit was opened and whether the recovert time has elasped
-                return True
-            
-            return False
+        # In HALF_OPEN the clock restarts too, so a trial request that never
+        # reports back cannot block the provider for good.
+        if time.monotonic() - self.opened_at >= self.recovery_time:
+            self.state = "HALF_OPEN"
+            self.opened_at = time.monotonic()
+            return True
 
-        if self.state == 'HALF_OPEN':
-            return False
-
+        return False
 
     def record_success(self):
         self.failure_count = 0
-        self.state = 'CLOSED'
+        self.state = "CLOSED"
         self.opened_at = None
 
     def record_failure(self):
         self.failure_count += 1
 
-        if self.failure_count >= self.failure_threshold or self.state == 'HALF_OPEN':
-            self.state = 'OPEN'
-            self.opened_at = time.time()
-
-
+        if self.state == "HALF_OPEN" or self.failure_count >= self.failure_threshold:
+            self.state = "OPEN"
+            self.opened_at = time.monotonic()

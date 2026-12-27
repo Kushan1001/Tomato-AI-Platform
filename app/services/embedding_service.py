@@ -6,7 +6,10 @@ class EmbeddingService:
 
     def __init__(self):
         self.client = AsyncOpenAI(
-            api_key=settings.OPENAI_API_KEY
+            api_key=settings.OPENAI_API_KEY,
+            # The cache is optional: a slow lookup must not hold up the reply.
+            timeout=3.0,
+            max_retries=0
         )
 
     async def create_embedding(self, text: str):
