@@ -11,6 +11,8 @@ from app.models.usage import UsageLog
 from app.core.config import settings
 from app.models.budget_reservation import BudgetReservation
 
+from app.models.api_key import APIKey
+
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.

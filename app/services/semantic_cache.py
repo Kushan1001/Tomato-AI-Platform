@@ -5,7 +5,6 @@ import uuid
 
 from app.core.config import settings
 from app.core.redis import async_redis_client
-from app.services.embedding_service import embedding_service
 
 
 class SemanticCache:
@@ -121,6 +120,27 @@ class SemanticCache:
             serialized_data,
             ex=self.ttl
         )
+
+    async def get_cache_hit_rate(self, team_id: str):
+
+        hits = int(
+            await self.redis.get(
+                f"semantic_cache:metrics:{team_id}:hits"
+            ) or 0
+        )
+
+        misses = int(
+            await self.redis.get(
+                f"semantic_cache:metrics:{team_id}:misses"
+            ) or 0
+        )
+
+        total = hits + misses
+
+        if total == 0:
+            return 0.0
+
+        return round((hits / total) * 100, 2)
 
 
 semantic_cache = SemanticCache()

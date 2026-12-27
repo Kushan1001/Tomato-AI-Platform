@@ -1,41 +1,42 @@
-from fastapi import Header, HTTPException
+import hashlib
+import hmac
+
+from fastapi import Depends, Header, HTTPException
+from sqlalchemy.orm import Session
+
+from app.core.database import get_db
+from app.models.api_key import APIKey
 
 
-VALID_API_KEYS = {
-    "tomato-test-key": {
-        "team_id": "team_1",
-        "api_key_id": "key_123"
-    },
-
-    "tomato-team2-test-key": {
-        "team_id": "team_2",
-        "api_key_id": "key_456"
-    }
-}
-
-async def verify_api_key(
-    authorization: str | None = Header(default=None)
+def verify_api_key(
+    authorization: str | None = Header(default=None),
+    db: Session = Depends(get_db),
 ):
+    """Authenticate Bearer keys against hashes stored in PostgreSQL."""
     if not authorization:
+        raise HTTPException(status_code=401, detail="Missing API key")
+
+    scheme, separator, raw_key = authorization.partition(" ")
+    if not separator or scheme.lower() != "bearer" or not raw_key.strip():
         raise HTTPException(
             status_code=401,
-            detail="Missing API key"
+            detail="Invalid authorization format",
         )
 
-    if not authorization.startswith("Bearer "):
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid authorization format"
-        )
+    key_hash = hashlib.sha256(raw_key.strip().encode("utf-8")).hexdigest()
+    record = (
+        db.query(APIKey)
+        .filter(APIKey.key_hash == key_hash)
+        .first()
+    )
 
-    api_key = authorization.replace("Bearer ", "", 1)
+    if record is None or not record.is_active:
+        # Constant-time comparison also avoids accidentally introducing
+        # a different comparison path if hash verification changes later.
+        hmac.compare_digest(key_hash, "0" * 64)
+        raise HTTPException(status_code=401, detail="Invalid API key")
 
-    key_data = VALID_API_KEYS.get(api_key)
-
-    if not key_data:
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid API key"
-        )
-
-    return key_data
+    return {
+        "team_id": record.team_id,
+        "api_key_id": record.api_key_id,
+    }
