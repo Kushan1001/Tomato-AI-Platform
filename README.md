@@ -180,14 +180,6 @@ Under **Teams and keys → Budgets and policies**, choose a candidate model and 
 - A copy is skipped if it would exceed the budget, if the request uses tools, or if the reply came from the cache.
 - Similarity compares meaning, not correctness. Use **Evaluations** to judge quality.
 
-## Known limits
-
-- The load test target of 50 ms is met until the first token and narrowly missed for the whole request. See [Load test](#load-test).
-- Failover works until a reply starts. If a provider fails halfway through a stream, the user sees an error.
-- Each gateway process has its own circuit breaker.
-- Personal data is found by patterns. Names and addresses are not removed, and some long numbers may be hidden by mistake.
-- Model prices and the dollar rate are fixed in `app/services/pricing_service.py`.
-
 ## Project structure
 
 | Path | Contents |
